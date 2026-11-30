@@ -127,6 +127,13 @@ pub struct KnativeDeploymentSpec {
     #[schemars(range(min = 0))]
     pub min_scale_latest: Option<i32>,
 
+    /// Maximum number of replicas for superseded versions only. Once a version is superseded
+    /// its revisions get this ceiling instead of `maxScale`, so a version that is only draining
+    /// invocations never scales past it. A rollback restores the latest version's `maxScale`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub max_scale_superseded: Option<i32>,
+
     /// Maximum number of replicas (default: unlimited)
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0))]
