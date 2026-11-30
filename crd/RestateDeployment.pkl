@@ -88,6 +88,12 @@ class Knative {
   /// Minimum number of replicas (default: 0 for scale-to-zero)
   minScale: Int(isPositive)?
 
+  /// Minimum number of replicas for the latest version only. When set, the Configuration the operator
+  /// currently routes to gets this floor instead of `minScale`, and once a version is superseded its
+  /// revisions fall back to `minScale` (0 when unset). Lets the latest version keep warm replicas while
+  /// draining versions scale to zero.
+  minScaleLatest: Int(isPositive)?
+
   /// Deployment tag - determines Restate deployment identity.
   ///
   /// A Restate deployment is a specific, versioned instance of your service code. Each deployment is

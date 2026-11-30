@@ -117,6 +117,16 @@ spec:
                     minimum: 0.0
                     nullable: true
                     type: integer
+                  minScaleLatest:
+                    description: |-
+                      Minimum number of replicas for the latest version only. When set, the Configuration
+                      the operator currently routes to gets this floor instead of `minScale`, and once a
+                      version is superseded its revisions fall back to `minScale` (0 when unset). Lets the
+                      latest version keep warm replicas while draining versions scale to zero.
+                    format: int32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
                   tag:
                     description: |-
                       Deployment tag - determines Restate deployment identity.

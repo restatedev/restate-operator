@@ -475,6 +475,7 @@ The `knative.tag` field controls how updates are handled:
 |-------|------|---------|-------------|
 | `knative.tag` | string | (hash) | Deployment identity tag |
 | `knative.minScale` | integer | 0 | Minimum replicas (0 enables scale-to-zero) |
+| `knative.minScaleLatest` | integer | unset | Minimum replicas for the latest version only; superseded versions fall back to `minScale` |
 | `knative.maxScale` | integer | unlimited | Maximum replicas |
 | `knative.target` | integer | 100 | Target concurrent requests per replica |
 
