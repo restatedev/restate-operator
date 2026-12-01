@@ -35,9 +35,9 @@ use tokio::{sync::RwLock, time::Duration};
 use tracing::*;
 
 use crate::controllers::{
-    CrdWait, Diagnostics, RECONCILING_CONDITION, ReadinessGate, State, log_suspended,
-    owned_annotations, reconciliation_suspended, state_after_reconcile, suspended_message,
-    wait_for_api_groups, wait_for_crd,
+    CrdWait, Diagnostics, RECONCILING_CONDITION, ReadinessGate, State, cluster_scoped_owners,
+    log_suspended, owned_annotations, reconciliation_suspended, state_after_reconcile,
+    suspended_message, wait_for_api_groups, wait_for_crd,
 };
 use crate::resources::ReconciliationState;
 use crate::resources::azureidentities::{
@@ -626,13 +626,13 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
 
     let controller = Controller::for_stream(rc_reflector, rc_store)
         .shutdown_on_signal()
-        .owns_stream(svc_watcher)
-        .owns_stream(cm_watcher)
-        .owns_stream(ns_watcher)
-        .owns_stream(svcacc_watcher)
-        .owns_stream(pdb_watcher)
-        .owns_stream(np_watcher)
-        .owns_stream(ss_reflector)
+        .watches_stream(svc_watcher, cluster_scoped_owners)
+        .watches_stream(cm_watcher, cluster_scoped_owners)
+        .watches_stream(ns_watcher, cluster_scoped_owners)
+        .watches_stream(svcacc_watcher, cluster_scoped_owners)
+        .watches_stream(pdb_watcher, cluster_scoped_owners)
+        .watches_stream(np_watcher, cluster_scoped_owners)
+        .watches_stream(ss_reflector, cluster_scoped_owners)
         .watches_stream(
             pvc_meta_reflector,
             |pvc| -> Option<ObjectRef<RestateCluster>> {
@@ -664,7 +664,9 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
         .touched_objects()
         .predicate_filter(changed_predicate);
 
-        controller.owns_stream(pia_watcher).owns_stream(job_watcher)
+        controller
+            .watches_stream(pia_watcher, cluster_scoped_owners)
+            .watches_stream(job_watcher, cluster_scoped_owners)
     } else {
         controller
     };
@@ -675,7 +677,7 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
             // avoid apply loops that seem to happen with crds
             .predicate_filter(changed_predicate);
 
-        controller.owns_stream(sgp_watcher)
+        controller.watches_stream(sgp_watcher, cluster_scoped_owners)
     } else {
         controller
     };
@@ -686,7 +688,7 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
             // avoid apply loops that seem to happen with crds
             .predicate_filter(changed_predicate);
 
-        controller.owns_stream(spc_watcher)
+        controller.watches_stream(spc_watcher, cluster_scoped_owners)
     } else {
         controller
     };
@@ -706,8 +708,8 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
         .predicate_filter(changed_predicate);
 
         controller
-            .owns_stream(ipm_watcher)
-            .owns_stream(wi_job_watcher)
+            .watches_stream(ipm_watcher, cluster_scoped_owners)
+            .watches_stream(wi_job_watcher, cluster_scoped_owners)
     } else {
         controller
     };
@@ -741,10 +743,10 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
         .predicate_filter(changed_predicate);
 
         controller
-            .owns_stream(uai_watcher)
-            .owns_stream(fic_watcher)
-            .owns_stream(ra_watcher)
-            .owns_stream(azure_job_watcher)
+            .watches_stream(uai_watcher, cluster_scoped_owners)
+            .watches_stream(fic_watcher, cluster_scoped_owners)
+            .watches_stream(ra_watcher, cluster_scoped_owners)
+            .watches_stream(azure_job_watcher, cluster_scoped_owners)
     } else {
         controller
     };
@@ -920,6 +922,27 @@ mod tests {
             .map(|rc| rc.metadata.resource_version.unwrap())
             .collect()
             .await
+    }
+
+    /// Events on a namespaced owned object must schedule the same key as events on the
+    /// RestateCluster itself, or the two run as separate, concurrent reconciles.
+    #[test]
+    fn owned_objects_map_to_the_cluster_key() {
+        let mut cluster = rc(1);
+        cluster.metadata.uid = Some("uid".into());
+        let mut job = Job::default();
+        job.metadata.name = Some("restate-wi-canary".into());
+        job.metadata.namespace = Some("test".into());
+        let owner = cluster.controller_owner_ref(&()).unwrap();
+        let mut other = owner.clone();
+        other.kind = "Deployment".into();
+        other.api_version = "apps/v1".into();
+        job.metadata.owner_references = Some(vec![other, owner]);
+
+        let keys = cluster_scoped_owners(job);
+
+        assert_eq!(keys, vec![ObjectRef::from_obj(&cluster)]);
+        assert_eq!(keys[0].namespace, None);
     }
 
     /// The operator's own status write, and the resourceVersion bump that comes with it,
