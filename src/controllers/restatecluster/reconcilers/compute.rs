@@ -876,7 +876,7 @@ pub async fn reconcile_compute(
         }
         (Some(_), None) => {
             delete_pod_identity_association(name, &pia_api, "restate").await?;
-            delete_job(name, &job_api, "restate-pia-canary").await?;
+            delete_job(name, &job_api, PIA_CANARY_JOB_NAME).await?;
         }
         (None, Some(aws_pod_identity_association_role_arn)) => {
             warn!(
@@ -988,7 +988,7 @@ pub async fn reconcile_compute(
         }
         (true, None) => {
             delete_iam_policy_member(name, &ipm_api, "restate-workload-identity").await?;
-            delete_job(name, &job_api, "restate-wi-canary").await?;
+            delete_job(name, &job_api, WI_CANARY_JOB_NAME).await?;
         }
         (false, Some(gcp_sa_email)) => {
             warn!(
@@ -1231,6 +1231,16 @@ struct CanaryConfig {
     pod_labels: Option<BTreeMap<String, String>>,
 }
 
+pub const PIA_CANARY_JOB_NAME: &str = "restate-pia-canary";
+pub const WI_CANARY_JOB_NAME: &str = "restate-wi-canary";
+/// Every Job the operator runs in a cluster's namespace besides Restate itself. The canaries'
+/// network policy selects their pods by these names, so a new canary belongs here.
+pub const CANARY_JOB_NAMES: [&str; 3] = [
+    PIA_CANARY_JOB_NAME,
+    WI_CANARY_JOB_NAME,
+    azure::CANARY_JOB_NAME,
+];
+
 /// Build a canary Job spec for cloud credential validation.
 fn canary_job_spec(
     base_metadata: &ObjectMeta,
@@ -1376,7 +1386,7 @@ async fn check_pia(
     canary_image: &str,
 ) -> Result<(), Error> {
     let config = CanaryConfig {
-        name: "restate-pia-canary",
+        name: PIA_CANARY_JOB_NAME,
         image: canary_image.into(),
         command: vec![
             "grep".into(),
@@ -1627,7 +1637,7 @@ async fn check_workload_identity(
     canary_image: &str,
 ) -> Result<(), Error> {
     let config = CanaryConfig {
-        name: "restate-wi-canary",
+        name: WI_CANARY_JOB_NAME,
         image: canary_image.into(),
         command: vec![
             "wget".into(),

@@ -183,6 +183,13 @@ class Security {
   /// If set, the operator will not create any network policies for this cluster. Defaults to false.
   disableNetworkPolicies: Boolean?
 
+  /// If true, the deny-all network policy covers every pod in the cluster's namespace, not only the
+  /// Restate pods, so no other pod there sends or receives traffic unless another policy admits it. The
+  /// operator's credential canaries keep the egress the Restate pods have: DNS, the public internet, the
+  /// network egress rules and the AWS Pod Identity agent. Has no effect when network policies are
+  /// disabled. Defaults to false.
+  isolateNamespace: Boolean?
+
   /// Egress rules to allow the cluster to make outbound requests; this is in addition to the default of
   /// allowing public internet access, cluster DNS access and pods labelled with
   /// `allow.restate.dev/<cluster-name>: "true"`. Providing a single empty rule will allow all outbound
