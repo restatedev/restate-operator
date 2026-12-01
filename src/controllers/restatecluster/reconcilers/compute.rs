@@ -1233,8 +1233,13 @@ struct CanaryConfig {
 
 pub const PIA_CANARY_JOB_NAME: &str = "restate-pia-canary";
 pub const WI_CANARY_JOB_NAME: &str = "restate-wi-canary";
-/// Every Job the operator runs in a cluster's namespace besides Restate itself.
-pub const CANARY_JOB_NAMES: [&str; 2] = [PIA_CANARY_JOB_NAME, WI_CANARY_JOB_NAME];
+/// Every Job the operator runs in a cluster's namespace besides Restate itself. The canaries'
+/// network policy selects their pods by these names, so a new canary belongs here.
+pub const CANARY_JOB_NAMES: [&str; 3] = [
+    PIA_CANARY_JOB_NAME,
+    WI_CANARY_JOB_NAME,
+    azure::CANARY_JOB_NAME,
+];
 
 /// Build a canary Job spec for cloud credential validation.
 fn canary_job_spec(

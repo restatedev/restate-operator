@@ -225,8 +225,9 @@ pub struct RestateClusterSecurity {
     pub disable_network_policies: Option<bool>,
     /// If true, the deny-all network policy covers every pod in the cluster's namespace, not only the
     /// Restate pods, so no other pod there sends or receives traffic unless another policy admits it.
-    /// The operator's credential canaries keep DNS, the network egress rules and the AWS Pod Identity
-    /// agent. Has no effect when network policies are disabled. Defaults to false.
+    /// The operator's credential canaries keep the egress the Restate pods have: DNS, the public
+    /// internet, the network egress rules and the AWS Pod Identity agent. Has no effect when network
+    /// policies are disabled. Defaults to false.
     pub isolate_namespace: Option<bool>,
     /// Network peers to allow inbound access to restate ports
     /// If unset, will not allow any new traffic. Set any of these to [] to allow all traffic - not recommended.

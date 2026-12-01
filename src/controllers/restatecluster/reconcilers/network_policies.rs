@@ -115,41 +115,45 @@ fn allow_public(base_metadata: &ObjectMeta) -> NetworkPolicy {
         spec: Some(NetworkPolicySpec {
             pod_selector: Some(label_selector(base_metadata)),
             policy_types: Some(vec!["Egress".into()]),
-            egress: Some(vec![NetworkPolicyEgressRule {
-                to: Some(vec![
-                    // we split the ipv4 space into two because there is a known issue with AWS VPC CNI
-                    // that makes using 0.0.0.0/0 as `cidr` very dangerous.
-                    // https://github.com/aws/aws-network-policy-agent/pull/58
-                    NetworkPolicyPeer {
-                        ip_block: Some(IPBlock {
-                            // 0.0.0.0 to 127.255.255.255
-                            cidr: "0.0.0.0/1".into(),
-                            except: Some(vec![
-                                // private IP ranges: https://en.wikipedia.org/wiki/Private_network
-                                "10.0.0.0/8".into(),
-                            ]),
-                        }),
-                        ..Default::default()
-                    },
-                    NetworkPolicyPeer {
-                        ip_block: Some(IPBlock {
-                            // 	128.0.0.0 to 255.255.255.255
-                            cidr: "128.0.0.0/1".into(),
-                            except: Some(vec![
-                                // private IP ranges: https://en.wikipedia.org/wiki/Private_network
-                                "192.168.0.0/16".into(),
-                                "172.16.0.0/12".into(),
-                                // and the link-local IP ranges, as this is used by AWS instance metadata
-                                "169.254.0.0/16".into(),
-                            ]),
-                        }),
-                        ..Default::default()
-                    },
-                ]),
-                ports: None, // all ports
-            }]),
+            egress: Some(vec![public_internet_egress_rule()]),
             ..Default::default()
         }),
+    }
+}
+
+fn public_internet_egress_rule() -> NetworkPolicyEgressRule {
+    NetworkPolicyEgressRule {
+        to: Some(vec![
+            // we split the ipv4 space into two because there is a known issue with AWS VPC CNI
+            // that makes using 0.0.0.0/0 as `cidr` very dangerous.
+            // https://github.com/aws/aws-network-policy-agent/pull/58
+            NetworkPolicyPeer {
+                ip_block: Some(IPBlock {
+                    // 0.0.0.0 to 127.255.255.255
+                    cidr: "0.0.0.0/1".into(),
+                    except: Some(vec![
+                        // private IP ranges: https://en.wikipedia.org/wiki/Private_network
+                        "10.0.0.0/8".into(),
+                    ]),
+                }),
+                ..Default::default()
+            },
+            NetworkPolicyPeer {
+                ip_block: Some(IPBlock {
+                    // 	128.0.0.0 to 255.255.255.255
+                    cidr: "128.0.0.0/1".into(),
+                    except: Some(vec![
+                        // private IP ranges: https://en.wikipedia.org/wiki/Private_network
+                        "192.168.0.0/16".into(),
+                        "172.16.0.0/12".into(),
+                        // and the link-local IP ranges, as this is used by AWS instance metadata
+                        "169.254.0.0/16".into(),
+                    ]),
+                }),
+                ..Default::default()
+            },
+        ]),
+        ports: None, // all ports
     }
 }
 
@@ -187,15 +191,16 @@ fn aws_pod_identity_egress_rule() -> NetworkPolicyEgressRule {
 
 const ALLOW_CANARY_EGRESS_POLICY_NAME: &str = "allow-canary-egress";
 
-/// With `isolate_namespace`, the canaries fall under the namespace-wide deny, and they need what the
-/// Restate pods need to obtain cloud credentials. The Job controller labels each pod with its Job's
-/// name, so the canaries' pod template stays as it is.
+/// With `isolate_namespace`, the canaries fall under the namespace-wide deny, and they get the egress
+/// the Restate pods have to obtain cloud credentials: the Azure canary calls Entra ID and Blob Storage
+/// on the public internet. The Job controller labels each pod with its Job's name, so the canaries'
+/// pod template stays as it is.
 fn allow_canary_egress(
     base_metadata: &ObjectMeta,
     user_egress: Option<&[crate::resources::restateclusters::NetworkPolicyEgressRule]>,
     aws_pod_identity: bool,
 ) -> NetworkPolicy {
-    let mut egress = vec![dns_egress_rule()];
+    let mut egress = vec![dns_egress_rule(), public_internet_egress_rule()];
     egress.extend(
         user_egress
             .into_iter()
@@ -598,7 +603,8 @@ mod tests {
             Some(
                 &[
                     "restate-pia-canary".to_string(),
-                    "restate-wi-canary".to_string()
+                    "restate-wi-canary".to_string(),
+                    "restate-azure-wi-canary".to_string(),
                 ][..]
             )
         );
@@ -608,12 +614,21 @@ mod tests {
             spec(&canary).egress,
             Some(vec![
                 dns_egress_rule(),
+                public_internet_egress_rule(),
                 NetworkPolicyEgressRule::from(metadata_server),
                 aws_pod_identity_egress_rule(),
             ])
         );
 
         let without_pia = allow_canary_egress(&base, None, false);
-        assert_eq!(spec(&without_pia).egress, Some(vec![dns_egress_rule()]));
+        assert_eq!(
+            spec(&without_pia).egress,
+            Some(vec![dns_egress_rule(), public_internet_egress_rule()])
+        );
+        // The canaries reach public endpoints the way the Restate pods do, not private ranges.
+        assert_eq!(
+            spec(&allow_public(&base)).egress,
+            Some(vec![public_internet_egress_rule()])
+        );
     }
 }

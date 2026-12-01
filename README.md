@@ -80,7 +80,7 @@ The `RestateCluster` CRD defines a Restate cluster. The operator watches for the
 **All other traffic is denied by default.**
 
 The default behaviour can be disabled with `spec.security.disableNetworkPolicies: true`.
-These rules apply to the Restate pods only. Set `spec.security.isolateNamespace: true` to make the deny cover every pod in the cluster's namespace, which suits a namespace that holds nothing but the cluster. The operator's credential canaries then keep DNS, the `networkEgressRules` and the AWS Pod Identity agent, and any other pod you run there needs a policy of its own.
+These rules apply to the Restate pods only. Set `spec.security.isolateNamespace: true` to make the deny cover every pod in the cluster's namespace, which suits a namespace that holds nothing but the cluster. The operator's credential canaries then keep the egress the Restate pods have: DNS, the public internet, the `networkEgressRules` and the AWS Pod Identity agent. Any other pod you run there needs a policy of its own.
 Alternatively, you can add new allowed inbound callers of the Restate ports with `spec.security.networkPeers.{ingress,admin,node}`, which are arrays of [`NetworkPolicyPeer`](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#networkpolicypeer-v1-networking-k8s-io).
 You can allow new outbound destinations by adding to the `spec.security.networkEgressRules` list, which is an array of [`NetworkPolicyEgressRule`](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#networkpolicyegressrule-v1-networking-k8s-io).
 
