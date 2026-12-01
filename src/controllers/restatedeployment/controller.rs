@@ -511,7 +511,7 @@ impl RestateDeployment {
                 reconcilers::disruption_budget::reconcile_version_pdb(
                     &ctx.client,
                     self,
-                    &replicaset,
+                    replicaset.owner_ref(&()).expect("ReplicaSet to have a uid"),
                     namespace,
                     &versioned_name,
                     &replicaset_selector,

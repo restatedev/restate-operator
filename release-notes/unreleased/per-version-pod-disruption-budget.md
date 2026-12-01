@@ -3,10 +3,11 @@
 ## New Feature
 
 ### What Changed
-`RestateDeployment` has a new optional field, `spec.podDisruptionBudget` (ReplicaSet mode only). It is a
+`RestateDeployment` has a new optional field, `spec.podDisruptionBudget`. It is a
 pass-through `PodDisruptionBudget` `.spec` without `selector`. The operator creates one budget per version
-that selects only that version's pods by `pod-template-hash`. The budget is owned by the version's
-ReplicaSet and is garbage-collected with it.
+that selects only that version's pods: by `pod-template-hash` in ReplicaSet mode, by
+`serving.knative.dev/configuration` in Knative mode. The budget is owned by the version's ReplicaSet or
+Configuration and is garbage-collected with it.
 
 ### Why This Matters
 A budget created next to the `RestateDeployment` can only select the pod template's labels, which match

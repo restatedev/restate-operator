@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use k8s_openapi::api::apps::v1::ReplicaSet;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+use kube::ResourceExt;
 use kube::api::{Api, Patch, PatchParams};
-use kube::{Resource, ResourceExt};
 use serde_json::{Value, json};
 use tracing::*;
 
@@ -14,25 +14,26 @@ use crate::{Error, Result};
 /// Field manager used for server-side applies of operator-managed PDBs.
 const FIELD_MANAGER: &str = "restate-operator/disruption-budget";
 
+/// The label Knative puts on every pod of a Configuration's Revisions.
+pub(crate) const CONFIGURATION_POD_LABEL: &str = "serving.knative.dev/configuration";
+
 /// Build the PodDisruptionBudget for a single version.
 ///
 /// `template` is the user-supplied pass-through PDB `.spec` (without `selector`).
-/// The operator injects `selector` as the version's ReplicaSet selector, which
-/// carries the pod-template-hash, so the budget counts only this version's pods:
-/// healthy pods of other versions can't make room for evicting this one's.
+/// The operator injects `selector` as labels only this version's pods carry (the
+/// ReplicaSet selector with its pod-template-hash, or the Knative Configuration
+/// label), so healthy pods of other versions can't make room for evicting this one's.
 ///
-/// The PDB shares the versioned ReplicaSet's name (1:1) and is owned by that
-/// ReplicaSet, so it is garbage-collected when the version is removed.
+/// The PDB shares the version's name (its ReplicaSet or Configuration, 1:1) and is
+/// owned by that object, so it is garbage-collected when the version is removed.
 pub(crate) fn build_version_pdb(
     rsd: &RestateDeployment,
-    replicaset: &ReplicaSet,
+    owner_ref: OwnerReference,
     namespace: &str,
     versioned_name: &str,
     match_labels: &BTreeMap<String, String>,
     template: &Value,
 ) -> Value {
-    let owner_ref = replicaset.owner_ref(&()).expect("ReplicaSet to have a uid");
-
     let mut spec = template.clone();
     if !spec.is_object() {
         spec = json!({});
@@ -69,7 +70,7 @@ pub(crate) fn build_version_pdb(
 pub(crate) async fn reconcile_version_pdb(
     client: &kube::Client,
     rsd: &RestateDeployment,
-    replicaset: &ReplicaSet,
+    owner_ref: OwnerReference,
     namespace: &str,
     versioned_name: &str,
     match_labels: &BTreeMap<String, String>,
@@ -77,7 +78,7 @@ pub(crate) async fn reconcile_version_pdb(
 ) -> Result<()> {
     let pdb = build_version_pdb(
         rsd,
-        replicaset,
+        owner_ref,
         namespace,
         versioned_name,
         match_labels,
@@ -116,6 +117,8 @@ pub(crate) async fn delete_version_pdb(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k8s_openapi::api::apps::v1::ReplicaSet;
+    use kube::Resource;
 
     fn make_rsd() -> RestateDeployment {
         let spec = serde_json::from_value(json!({
@@ -158,7 +161,9 @@ mod tests {
     fn build(template: Value) -> Value {
         build_version_pdb(
             &make_rsd(),
-            &make_replicaset(),
+            make_replicaset()
+                .owner_ref(&())
+                .expect("ReplicaSet to have a uid"),
             "ns",
             "greeter-abc",
             &match_labels(),

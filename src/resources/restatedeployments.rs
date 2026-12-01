@@ -160,10 +160,6 @@ pub struct KnativeDeploymentSpec {
 #[x_kube(validation = Rule::new(
     "!has(self.autoscaling) || !has(self.deploymentMode) || self.deploymentMode != 'knative'"
 ).message("spec.autoscaling is only supported in replicaset mode (not knative)"))]
-// Per-version disruption budgets are only wired into the ReplicaSet path.
-#[x_kube(validation = Rule::new(
-    "!has(self.podDisruptionBudget) || !has(self.deploymentMode) || self.deploymentMode != 'knative'"
-).message("spec.podDisruptionBudget is only supported in replicaset mode (not knative)"))]
 pub struct RestateDeploymentSpec {
     /// Deployment mode: replicaset (default) or knative.
     /// This field is immutable after creation.
@@ -228,10 +224,11 @@ pub struct RestateDeploymentSpec {
     #[schemars(schema_with = "autoscaling_schema")]
     pub autoscaling: Option<serde_json::Value>,
 
-    /// Optional PodDisruptionBudget for each version. ReplicaSet mode only.
+    /// Optional PodDisruptionBudget for each version.
     ///
     /// When set, the operator creates one PodDisruptionBudget per version, selecting
-    /// only that version's pods (by pod-template-hash), so a voluntary disruption such
+    /// only that version's pods (by pod-template-hash in ReplicaSet mode, by the
+    /// Knative Configuration label in Knative mode), so a voluntary disruption such
     /// as a node drain can't evict every pod of the version Restate is calling. A
     /// single budget over the pod template's labels would count every version's pods,
     /// letting healthy pods of other versions make room for evicting all of this one's.
@@ -240,8 +237,9 @@ pub struct RestateDeploymentSpec {
     /// `maxUnavailable`, and optionally `unhealthyPodEvictionPolicy`. The operator
     /// injects `selector` per version, so it must be omitted.
     ///
-    /// The budget is applied to the latest version and owned by its ReplicaSet, so a
-    /// superseded version keeps it while it drains and loses it when it is removed.
+    /// The budget is applied to the latest version and owned by its ReplicaSet or
+    /// Configuration, so a superseded version keeps it while it drains and loses it
+    /// when it is removed.
     /// Prefer `maxUnavailable`: `minAvailable: 1` on a version scaled to one replica
     /// blocks every drain of that pod's node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
