@@ -8,6 +8,7 @@ use futures::StreamExt;
 use k8s_openapi::api::apps::v1::{ReplicaSet, ReplicaSetStatus};
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::core::v1::{Secret, Service};
+use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::api::{Api, ObjectMeta, PartialObjectMetaExt, Patch, PatchParams, ResourceExt};
@@ -95,6 +96,8 @@ pub(super) struct Context {
     pub configuration_store: Store<Configuration>,
     /// Store for operator-managed per-version HorizontalPodAutoscalers
     pub hpa_store: Store<HorizontalPodAutoscaler>,
+    /// Store for operator-managed per-version PodDisruptionBudgets
+    pub pdb_store: Store<PodDisruptionBudget>,
     /// The namespace in which this operator runs
     pub operator_namespace: String,
     /// The cluster DNS suffix (e.g. "cluster.local")
@@ -130,6 +133,7 @@ impl Context {
         revision_store: Store<Revision>,
         configuration_store: Store<Configuration>,
         hpa_store: Store<HorizontalPodAutoscaler>,
+        pdb_store: Store<PodDisruptionBudget>,
         metrics: Metrics,
         state: State,
     ) -> Arc<Context> {
@@ -142,6 +146,7 @@ impl Context {
             revision_store,
             configuration_store,
             hpa_store,
+            pdb_store,
             operator_namespace: state.operator_namespace,
             cluster_dns: state.cluster_dns,
             metrics,
@@ -496,6 +501,38 @@ impl RestateDeployment {
         if ctx.hpa_store.get(&latest_hpa).is_some() {
             reconcilers::autoscaling::delete_version_hpa(&ctx.client, namespace, &versioned_name)
                 .await?;
+        }
+
+        // The budget selects this version's pods only (the selector carries the
+        // pod-template-hash) and is owned by its ReplicaSet, so it follows the version
+        // through its drain and is garbage-collected with it.
+        match &self.spec.pod_disruption_budget {
+            Some(template) => {
+                reconcilers::disruption_budget::reconcile_version_pdb(
+                    &ctx.client,
+                    self,
+                    &replicaset,
+                    namespace,
+                    &versioned_name,
+                    &replicaset_selector,
+                    template,
+                )
+                .await?
+            }
+            // Gated on the owned-PDB cache so it's a no-op (no API call) unless the
+            // field was just removed.
+            None => {
+                let latest_pdb =
+                    ObjectRef::<PodDisruptionBudget>::new(&versioned_name).within(namespace);
+                if ctx.pdb_store.get(&latest_pdb).is_some() {
+                    reconcilers::disruption_budget::delete_version_pdb(
+                        &ctx.client,
+                        namespace,
+                        &versioned_name,
+                    )
+                    .await?
+                }
+            }
         }
 
         let mut service_labels = propagated_labels(self.labels());
@@ -1794,6 +1831,7 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
     let secrets: Api<Secret> = Api::namespaced(client.clone(), &state.operator_namespace);
     let services: Api<Service> = Api::all(client.clone());
     let hpas: Api<HorizontalPodAutoscaler> = Api::all(client.clone());
+    let pdbs: Api<PodDisruptionBudget> = Api::all(client.clone());
 
     match wait_for_crd::<RestateDeployment>(
         ReadinessGate::RestateDeployment,
@@ -1838,6 +1876,15 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
             .default_backoff()
             // Wake the owner on a managed HPA's spec change, not the controller's frequent
             // status heartbeats. After the reflector write, so `hpa_store` still sees every update.
+            .predicate_filter(predicates::generation);
+
+    // PDBs are owned by their version's ReplicaSet, not the RestateDeployment, so they
+    // map back to it by label. Spec changes only: status moves with every pod.
+    let (pdb_store, pdb_writer) = kube::runtime::reflector::store();
+    let pdb_reflector =
+        kube::runtime::reflector(pdb_writer, kube::runtime::watcher(pdbs, cfg.clone()))
+            .touched_objects()
+            .default_backoff()
             .predicate_filter(predicates::generation);
 
     let (rce_store, rce_writer) = kube::runtime::reflector::store();
@@ -1944,6 +1991,11 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
         .watches_stream(secret_reflector, |_| std::iter::empty())
         .owns(services, cfg.clone())
         .owns_stream(hpa_reflector)
+        .watches_stream(pdb_reflector, |pdb| {
+            let name = pdb.labels().get(OWNED_BY_LABEL)?;
+            let namespace = pdb.namespace()?;
+            Some(ObjectRef::new(name).within(&namespace))
+        })
         .run(
             reconcile,
             error_policy,
@@ -1955,6 +2007,7 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
                 revision_store,
                 configuration_store,
                 hpa_store,
+                pdb_store,
                 metrics,
                 state,
             ),

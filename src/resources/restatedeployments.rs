@@ -160,6 +160,10 @@ pub struct KnativeDeploymentSpec {
 #[x_kube(validation = Rule::new(
     "!has(self.autoscaling) || !has(self.deploymentMode) || self.deploymentMode != 'knative'"
 ).message("spec.autoscaling is only supported in replicaset mode (not knative)"))]
+// Per-version disruption budgets are only wired into the ReplicaSet path.
+#[x_kube(validation = Rule::new(
+    "!has(self.podDisruptionBudget) || !has(self.deploymentMode) || self.deploymentMode != 'knative'"
+).message("spec.podDisruptionBudget is only supported in replicaset mode (not knative)"))]
 pub struct RestateDeploymentSpec {
     /// Deployment mode: replicaset (default) or knative.
     /// This field is immutable after creation.
@@ -223,6 +227,26 @@ pub struct RestateDeploymentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "autoscaling_schema")]
     pub autoscaling: Option<serde_json::Value>,
+
+    /// Optional PodDisruptionBudget for each version. ReplicaSet mode only.
+    ///
+    /// When set, the operator creates one PodDisruptionBudget per version, selecting
+    /// only that version's pods (by pod-template-hash), so a voluntary disruption such
+    /// as a node drain can't evict every pod of the version Restate is calling. A
+    /// single budget over the pod template's labels would count every version's pods,
+    /// letting healthy pods of other versions make room for evicting all of this one's.
+    ///
+    /// This is a pass-through PodDisruptionBudget `.spec`: provide `minAvailable` or
+    /// `maxUnavailable`, and optionally `unhealthyPodEvictionPolicy`. The operator
+    /// injects `selector` per version, so it must be omitted.
+    ///
+    /// The budget is applied to the latest version and owned by its ReplicaSet, so a
+    /// superseded version keeps it while it drains and loses it when it is removed.
+    /// Prefer `maxUnavailable`: `minAvailable: 1` on a version scaled to one replica
+    /// blocks every drain of that pod's node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "pod_disruption_budget_schema")]
+    pub pod_disruption_budget: Option<serde_json::Value>,
 }
 
 fn default_replicas() -> i32 {
@@ -234,6 +258,15 @@ fn autoscaling_schema(_g: &mut schemars::SchemaGenerator) -> Schema {
     // rule can reference `self.autoscaling`), while preserve-unknown keeps its
     // contents a free-form pass-through HPA spec. An HPA `.spec` is always an
     // object, so this is also simply the more accurate schema.
+    schemars::json_schema!({
+        "type": "object",
+        "x-kubernetes-preserve-unknown-fields": true
+    })
+}
+
+fn pod_disruption_budget_schema(_g: &mut schemars::SchemaGenerator) -> Schema {
+    // An object so the spec-level CEL rule can reference `self.podDisruptionBudget`;
+    // its contents are a free-form pass-through PDB spec.
     schemars::json_schema!({
         "type": "object",
         "x-kubernetes-preserve-unknown-fields": true

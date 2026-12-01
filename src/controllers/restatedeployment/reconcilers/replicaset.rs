@@ -631,6 +631,7 @@ mod tests {
                     drain: None,
                 },
                 autoscaling: None,
+                pod_disruption_budget: None,
             },
         )
     }
@@ -954,6 +955,7 @@ mod tests {
 
             let (replicasets_store, rs_writer) = store_of(replicasets);
             let (hpa_store, hpa_writer) = store_of(hpas);
+            let (pdb_store, pdb_writer) = store_of(vec![]);
             let (rce_store, rce_writer) = store_of(vec![]);
             let (secret_store, secret_writer) = store_of(vec![]);
             let (revision_store, revision_writer) = store_of(vec![]);
@@ -967,6 +969,7 @@ mod tests {
                 revision_store,
                 configuration_store,
                 hpa_store,
+                pdb_store,
                 Metrics::default(),
                 State::new(
                     None,
@@ -990,6 +993,7 @@ mod tests {
                 _writers: vec![
                     rs_writer,
                     hpa_writer,
+                    pdb_writer,
                     rce_writer,
                     secret_writer,
                     revision_writer,
