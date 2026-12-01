@@ -80,6 +80,7 @@ The `RestateCluster` CRD defines a Restate cluster. The operator watches for the
 **All other traffic is denied by default.**
 
 The default behaviour can be disabled with `spec.security.disableNetworkPolicies: true`.
+These rules apply to the Restate pods only. Set `spec.security.isolateNamespace: true` to make the deny cover every pod in the cluster's namespace, which suits a namespace that holds nothing but the cluster. The operator's credential canaries then keep DNS, the `networkEgressRules` and the AWS Pod Identity agent, and any other pod you run there needs a policy of its own.
 Alternatively, you can add new allowed inbound callers of the Restate ports with `spec.security.networkPeers.{ingress,admin,node}`, which are arrays of [`NetworkPolicyPeer`](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#networkpolicypeer-v1-networking-k8s-io).
 You can allow new outbound destinations by adding to the `spec.security.networkEgressRules` list, which is an array of [`NetworkPolicyEgressRule`](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#networkpolicyegressrule-v1-networking-k8s-io).
 
@@ -191,6 +192,7 @@ This feature is particularly useful for Raft-based metadata clusters where manua
 | Field | Type | Description |
 |---|---|---|
 | `disableNetworkPolicies` | `boolean` | If `true`, the operator will not create any network policies. Defaults to `false`. |
+| `isolateNamespace` | `boolean` | If `true`, the deny-all policy covers every pod in the namespace, not only the Restate pods. Defaults to `false`. |
 | `allowOperatorAccessToAdmin` | `boolean` | If `true`, adds a rule to allow the operator to access the admin API. Needed for `RestateDeployment`. Defaults to `true`. |
 | `networkPeers` | `object` | Defines network peers to allow inbound access to `admin`, `ingress`, and `node` ports. |
 | `networkEgressRules` | `array` | Custom egress rules for outbound traffic from the cluster. |
