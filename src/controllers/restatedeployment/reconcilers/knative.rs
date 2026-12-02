@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, DeleteParams, PartialObjectMetaExt, Patch, PatchParams, PropagationPolicy};
 use kube::runtime::events::{Event, EventType};
@@ -18,6 +19,7 @@ use crate::controllers::restatedeployment::cleanup::{
 use crate::controllers::restatedeployment::controller::{
     Context, RESTATE_DEPLOYMENT_ID_ANNOTATION, propagated_labels,
 };
+use crate::controllers::restatedeployment::reconcilers::disruption_budget;
 use crate::controllers::restatedeployment::reconcilers::replicaset::generate_pod_template_hash;
 use crate::controllers::restatedeployment::registration;
 use crate::resources::knative::{
@@ -124,6 +126,34 @@ pub async fn reconcile_knative(
     // Apply Configuration for current tag
     let config = reconcile_configuration(ctx, rsd, &config_name, namespace, &tag).await?;
     trace!(configuration = %config.name_any(), "Configuration reconciled");
+
+    // Knative labels every pod of a Configuration's Revisions with its name, so the
+    // budget counts this version's pods only. Owned by the Configuration, it follows
+    // the version through its drain and is garbage-collected with it.
+    match &rsd.spec.pod_disruption_budget {
+        Some(template) => {
+            disruption_budget::reconcile_version_pdb(
+                &ctx.client,
+                rsd,
+                config.owner_ref(&()).expect("Configuration to have a uid"),
+                namespace,
+                &config_name,
+                &std::collections::BTreeMap::from([(
+                    disruption_budget::CONFIGURATION_POD_LABEL.to_owned(),
+                    config_name.clone(),
+                )]),
+                template,
+            )
+            .await?
+        }
+        // Gated on the owned-PDB cache so it's a no-op unless the field was just removed.
+        None => {
+            let latest_pdb = ObjectRef::<PodDisruptionBudget>::new(&config_name).within(namespace);
+            if ctx.pdb_store.get(&latest_pdb).is_some() {
+                disruption_budget::delete_version_pdb(&ctx.client, namespace, &config_name).await?
+            }
+        }
+    }
 
     // Apply Route for current tag
     let route = reconcile_route(ctx, rsd, &route_name, namespace, &config).await?;
