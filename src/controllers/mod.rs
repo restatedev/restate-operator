@@ -9,6 +9,7 @@ use kube::Resource;
 use kube::client::Client;
 use kube::runtime::WatchStreamExt;
 use kube::runtime::events::{Event, EventType, Recorder};
+use kube::runtime::reflector::ObjectRef;
 use kube::runtime::{reflector, watcher};
 use serde::Serialize;
 use tokio::sync::RwLock;
@@ -23,6 +24,25 @@ use crate::resources::ReconciliationState;
 pub mod restatecloudenvironment;
 pub mod restatecluster;
 pub mod restatedeployment;
+
+/// Maps an owned object to its owners of the cluster-scoped kind `Owner`, keyed by name only.
+///
+/// `owns` and `owns_stream` build the owner key with the owned object's namespace. For a
+/// cluster-scoped owner that key differs from the one its own watcher produces, and the
+/// scheduler only deduplicates equal keys, so one owner would get two concurrent reconcilers.
+pub fn cluster_scoped_owners<Owner, Child>(child: Child) -> Vec<ObjectRef<Owner>>
+where
+    Owner: Resource<DynamicType = ()>,
+    Child: Resource,
+{
+    child
+        .meta()
+        .owner_references
+        .iter()
+        .flatten()
+        .filter_map(|owner| ObjectRef::from_owner_ref(None, owner, ()))
+        .collect()
+}
 
 /// How often each controller re-checks for its missing CRD, and how often the aggregate
 /// `WaitingForCRD` event is re-published while any are missing.
