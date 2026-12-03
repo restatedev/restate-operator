@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -33,6 +34,9 @@ const RESTATE_REGISTERED_AT_ANNOTATION: &str = "restate.dev/registered-at";
 const RESTATE_DEPLOYMENT_ANNOTATION: &str = "restate.dev/deployment";
 const RESTATE_POD_TEMPLATE_ANNOTATION: &str = "restate.dev/pod-template";
 const KNATIVE_INITIAL_SCALE_ANNOTATION: &str = "autoscaling.knative.dev/initial-scale";
+const KNATIVE_MIN_SCALE_ANNOTATION: &str = "autoscaling.knative.dev/min-scale";
+const KNATIVE_MAX_SCALE_ANNOTATION: &str = "autoscaling.knative.dev/max-scale";
+const KNATIVE_CONFIGURATION_LABEL: &str = "serving.knative.dev/configuration";
 
 /// Main Knative reconciliation function
 /// Updates status in-place and returns the next_removal time for requeue logic
@@ -166,6 +170,11 @@ pub async fn reconcile_knative(
     // Update status with latest_revision from Configuration
     if let Some(knative_status) = status.knative.as_mut() {
         knative_status.latest_revision = Some(latest_revision.clone());
+    }
+
+    // A rollback re-routes a Configuration whose revisions were lowered when it was superseded
+    if let Some(scale) = latest_scale(rsd, &config) {
+        set_revision_scale(ctx, namespace, &latest_revision, &scale).await?;
     }
 
     // Fetch the full Revision object for replica counts
@@ -407,16 +416,15 @@ fn build_configuration_spec(
 
     // Apply operator defaults for autoscaling (user can override by setting these in template.metadata.annotations)
     // Use entry().or_insert() so user annotations take precedence
-    if let Some(min) = knative_spec.min_scale {
-        template_annotations
-            .entry("autoscaling.knative.dev/min-scale".to_string())
-            .or_insert(min.to_string());
-    } else {
-        // Default to scale-to-zero if user hasn't set it
-        template_annotations
-            .entry("autoscaling.knative.dev/min-scale".to_string())
-            .or_insert("0".to_string());
-    }
+    // Only the routed version is built from this spec, so it gets the latest-version floor
+    // when one is set; scale-to-zero is the default
+    let min_scale = knative_spec
+        .min_scale_latest
+        .or(knative_spec.min_scale)
+        .unwrap_or(0);
+    template_annotations
+        .entry(KNATIVE_MIN_SCALE_ANNOTATION.to_string())
+        .or_insert(min_scale.to_string());
 
     if let Some(max) = knative_spec.max_scale {
         template_annotations
@@ -901,8 +909,16 @@ pub async fn cleanup_old_configurations(
 
     let now = chrono::Utc::now();
 
+    let superseded_scale = superseded_scale(rsd);
+
     for config in configurations {
         let config_name = config.name_any();
+
+        // The Configuration keeps the latest-version floor in its template; lowering its
+        // revisions instead leaves the template, and so the Revision, unchanged
+        if let Some(scale) = &superseded_scale {
+            lower_superseded_revisions(ctx, namespace, &config_name, scale).await?;
+        }
 
         let config_deployment_id = config
             .metadata
@@ -1060,6 +1076,130 @@ fn get_configuration_tag(config: &Configuration) -> Option<String> {
         .cloned()
 }
 
+/// Scale annotations the operator sets on a Revision; `None` leaves that annotation alone
+#[derive(Debug, PartialEq)]
+struct RevisionScale {
+    min: Option<String>,
+    max: Option<String>,
+}
+
+/// The scale a superseded version's revisions get, if `minScaleLatest` or `maxScaleSuperseded` is set
+fn superseded_scale(rsd: &RestateDeployment) -> Option<RevisionScale> {
+    let knative = rsd.spec.knative.as_ref()?;
+    if knative.min_scale_latest.is_none() && knative.max_scale_superseded.is_none() {
+        return None;
+    }
+    Some(RevisionScale {
+        min: knative
+            .min_scale_latest
+            .map(|_| knative.min_scale.unwrap_or(0).to_string()),
+        max: knative.max_scale_superseded.map(|max| max.to_string()),
+    })
+}
+
+/// The scale that restores a re-routed (rolled back) Configuration's revisions to its template.
+/// A template without `max-scale` is unbounded, which Knative spells `max-scale: 0`.
+fn latest_scale(rsd: &RestateDeployment, config: &Configuration) -> Option<RevisionScale> {
+    let superseded = superseded_scale(rsd)?;
+    Some(RevisionScale {
+        min: superseded
+            .min
+            .and(template_annotation(config, KNATIVE_MIN_SCALE_ANNOTATION)),
+        max: superseded.max.map(|_| {
+            template_annotation(config, KNATIVE_MAX_SCALE_ANNOTATION).unwrap_or("0".to_string())
+        }),
+    })
+}
+
+/// An annotation in a Configuration's revision template
+fn template_annotation(config: &Configuration, key: &str) -> Option<String> {
+    config
+        .spec
+        .template
+        .as_ref()
+        .and_then(|t| t.metadata.as_ref())
+        .and_then(|m| m.annotations.as_ref())
+        .and_then(|a| a.get(key))
+        .cloned()
+}
+
+/// Set the scale annotations on every Revision of a superseded Configuration. Knative copies a
+/// Revision's autoscaling annotations to its PodAutoscaler on every reconcile, and never
+/// rewrites them on an existing Revision, so the lowered values hold.
+async fn lower_superseded_revisions(
+    ctx: &Context,
+    namespace: &str,
+    config_name: &str,
+    scale: &RevisionScale,
+) -> Result<()> {
+    let revisions = ctx.revision_store.state();
+    let revisions = revisions.iter().filter(|revision| {
+        revision.namespace().as_deref().unwrap_or("default") == namespace
+            && revision
+                .labels()
+                .get(KNATIVE_CONFIGURATION_LABEL)
+                .map(String::as_str)
+                == Some(config_name)
+    });
+
+    for revision in revisions {
+        set_revision_scale(ctx, namespace, &revision.name_any(), scale).await?;
+    }
+
+    Ok(())
+}
+
+/// Set a Revision's scale annotations, skipping the patch when they already match
+async fn set_revision_scale(
+    ctx: &Context,
+    namespace: &str,
+    revision_name: &str,
+    scale: &RevisionScale,
+) -> Result<()> {
+    let desired: BTreeMap<String, String> = [
+        (KNATIVE_MIN_SCALE_ANNOTATION, &scale.min),
+        (KNATIVE_MAX_SCALE_ANNOTATION, &scale.max),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.as_ref().map(|v| (key.to_string(), v.clone())))
+    .collect();
+    if desired.is_empty() {
+        return Ok(());
+    }
+
+    let up_to_date = ctx
+        .revision_store
+        .get(&ObjectRef::new(revision_name).within(namespace))
+        .is_some_and(|revision| {
+            let current = revision.annotations();
+            desired
+                .iter()
+                .all(|(key, value)| current.get(key) == Some(value))
+        });
+    if up_to_date {
+        return Ok(());
+    }
+
+    debug!("Setting {desired:?} on Revision {revision_name} in namespace {namespace}");
+
+    let revision_api: Api<Revision> = Api::namespaced(ctx.client.clone(), namespace);
+    revision_api
+        .patch_metadata(
+            revision_name,
+            &PatchParams::apply("restate-operator/min-scale-latest").force(),
+            &Patch::Apply(
+                ObjectMeta {
+                    annotations: Some(desired),
+                    ..Default::default()
+                }
+                .into_request_partial::<Revision>(),
+            ),
+        )
+        .await?;
+
+    Ok(())
+}
+
 /// Get initial-scale from Configuration template annotations
 /// Returns the value of `autoscaling.knative.dev/initial-scale` annotation, or 1 if not set
 fn get_initial_scale(config: &Configuration) -> i32 {
@@ -1088,4 +1228,112 @@ async fn delete_configuration(ctx: &Context, namespace: &str, config_name: &str)
     config_api.delete(config_name, &dp).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn knative_rsd(knative: serde_json::Value) -> RestateDeployment {
+        serde_json::from_value(json!({
+            "apiVersion": "restate.dev/v1beta1",
+            "kind": "RestateDeployment",
+            "metadata": { "name": "greeter", "namespace": "apps", "uid": "uid-1" },
+            "spec": {
+                "replicas": 1,
+                "revisionHistoryLimit": 10,
+                "deploymentMode": "knative",
+                "knative": knative,
+                "template": {
+                    "spec": {
+                        "containers": [{
+                            "name": "app",
+                            "image": "greeter:latest",
+                            "ports": [{ "name": "h2c", "containerPort": 9080 }],
+                        }],
+                    },
+                },
+                "restate": { "register": { "url": "http://restate:9070/" } },
+            },
+        }))
+        .expect("test RestateDeployment deserializes")
+    }
+
+    fn built_min_scale(rsd: &RestateDeployment) -> serde_json::Value {
+        let spec = build_configuration_spec(rsd, "greeter-v1", "apps", "v1", None)
+            .expect("Configuration spec builds");
+        spec["spec"]["template"]["metadata"]["annotations"][KNATIVE_MIN_SCALE_ANNOTATION].clone()
+    }
+
+    fn scale(min: Option<&str>, max: Option<&str>) -> Option<RevisionScale> {
+        Some(RevisionScale {
+            min: min.map(str::to_string),
+            max: max.map(str::to_string),
+        })
+    }
+
+    fn built_configuration(rsd: &RestateDeployment) -> Configuration {
+        let spec = build_configuration_spec(rsd, "greeter-v1", "apps", "v1", None)
+            .expect("Configuration spec builds");
+        serde_json::from_value(json!({
+            "apiVersion": "serving.knative.dev/v1",
+            "kind": "Configuration",
+            "metadata": { "name": "greeter-v1", "namespace": "apps" },
+            "spec": spec["spec"],
+        }))
+        .expect("Configuration deserializes")
+    }
+
+    #[test]
+    fn the_latest_version_gets_the_latest_floor() {
+        let rsd = knative_rsd(json!({ "tag": "v1", "minScale": 0, "minScaleLatest": 2 }));
+        assert_eq!(built_min_scale(&rsd), json!("2"));
+        assert_eq!(superseded_scale(&rsd), scale(Some("0"), None));
+    }
+
+    #[test]
+    fn superseded_versions_fall_back_to_min_scale() {
+        let rsd = knative_rsd(json!({ "tag": "v1", "minScale": 1, "minScaleLatest": 3 }));
+        assert_eq!(built_min_scale(&rsd), json!("3"));
+        assert_eq!(superseded_scale(&rsd), scale(Some("1"), None));
+    }
+
+    #[test]
+    fn superseded_versions_get_the_superseded_ceiling() {
+        let rsd = knative_rsd(json!({
+            "tag": "v1", "minScale": 0, "minScaleLatest": 2, "maxScale": 2, "maxScaleSuperseded": 1,
+        }));
+        assert_eq!(superseded_scale(&rsd), scale(Some("0"), Some("1")));
+
+        let rsd = knative_rsd(json!({ "tag": "v1", "maxScale": 4, "maxScaleSuperseded": 1 }));
+        assert_eq!(superseded_scale(&rsd), scale(None, Some("1")));
+    }
+
+    #[test]
+    fn a_rollback_restores_the_template_scale() {
+        let rsd = knative_rsd(json!({
+            "tag": "v1", "minScale": 0, "minScaleLatest": 2, "maxScale": 2, "maxScaleSuperseded": 1,
+        }));
+        let config = built_configuration(&rsd);
+        assert_eq!(latest_scale(&rsd, &config), scale(Some("2"), Some("2")));
+
+        let rsd = knative_rsd(json!({ "tag": "v1", "maxScaleSuperseded": 1 }));
+        let config = built_configuration(&rsd);
+        assert_eq!(latest_scale(&rsd, &config), scale(None, Some("0")));
+
+        let rsd = knative_rsd(json!({ "tag": "v1", "minScaleLatest": 2 }));
+        let config = built_configuration(&rsd);
+        assert_eq!(latest_scale(&rsd, &config), scale(Some("2"), None));
+    }
+
+    #[test]
+    fn without_a_latest_floor_nothing_changes() {
+        let rsd = knative_rsd(json!({ "tag": "v1", "minScale": 1 }));
+        assert_eq!(built_min_scale(&rsd), json!("1"));
+        assert_eq!(superseded_scale(&rsd), None);
+
+        let rsd = knative_rsd(json!({ "tag": "v1" }));
+        assert_eq!(built_min_scale(&rsd), json!("0"));
+        assert_eq!(superseded_scale(&rsd), None);
+    }
 }

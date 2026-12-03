@@ -85,8 +85,19 @@ class Knative {
   /// Maximum number of replicas (default: unlimited)
   maxScale: Int(isPositive)?
 
+  /// Maximum number of replicas for superseded versions only. Once a version is superseded its revisions
+  /// get this ceiling instead of `maxScale`, so a version that is only draining invocations never scales
+  /// past it. A rollback restores the latest version's `maxScale`.
+  maxScaleSuperseded: Int(this >= 1.0)?
+
   /// Minimum number of replicas (default: 0 for scale-to-zero)
   minScale: Int(isPositive)?
+
+  /// Minimum number of replicas for the latest version only. When set, the Configuration the operator
+  /// currently routes to gets this floor instead of `minScale`, and once a version is superseded its
+  /// revisions fall back to `minScale` (0 when unset). Lets the latest version keep warm replicas while
+  /// draining versions scale to zero.
+  minScaleLatest: Int(isPositive)?
 
   /// Deployment tag - determines Restate deployment identity.
   ///
