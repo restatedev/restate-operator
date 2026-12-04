@@ -262,6 +262,7 @@ kubectl delete pod -n restate-operator -l app=restate-operator
 
 - `version` - Image tag override (defaults to chart version)
 - `image.repository` - Image repository (default: `ghcr.io/restatedev/restate-operator`)
+- `image.digest` - A `sha256:` digest. When set, the image is `<repository>@<digest>` and `version` no longer chooses it, though the `app.kubernetes.io/version` label still shows `version`
 - `image.pullPolicy` - Pull policy (default: `IfNotPresent`)
 - `awsPodIdentityAssociationCluster` - Enables EKS Pod Identity support
 - `gcpWorkloadIdentity` - Enables GCP Workload Identity via Config Connector
