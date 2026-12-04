@@ -18,6 +18,11 @@ installCrds: true
 
 image:
   repository: ghcr.io/restatedev/restate-operator
+  # Optional. A sha256 digest, such as sha256:<64 hex>. When set, the operator runs
+  # <repository>@<digest> and the version tag is left out, so a registry that holds the image only
+  # by digest, such as a copy made with `imgpkg copy`, serves it. The digest then decides the image,
+  # and `version` only sets the app.kubernetes.io/version label, so keep it at the digest's release.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
