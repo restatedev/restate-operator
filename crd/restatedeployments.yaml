@@ -111,8 +111,27 @@ spec:
                     minimum: 0.0
                     nullable: true
                     type: integer
+                  maxScaleSuperseded:
+                    description: |-
+                      Maximum number of replicas for superseded versions only. Once a version is superseded
+                      its revisions get this ceiling instead of `maxScale`, so a version that is only draining
+                      invocations never scales past it. A rollback restores the latest version's `maxScale`.
+                    format: int32
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
                   minScale:
                     description: 'Minimum number of replicas (default: 0 for scale-to-zero)'
+                    format: int32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  minScaleLatest:
+                    description: |-
+                      Minimum number of replicas for the latest version only. When set, the Configuration
+                      the operator currently routes to gets this floor instead of `minScale`, and once a
+                      version is superseded its revisions fall back to `minScale` (0 when unset). Lets the
+                      latest version keep warm replicas while draining versions scale to zero.
                     format: int32
                     minimum: 0.0
                     nullable: true
