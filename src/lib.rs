@@ -99,6 +99,18 @@ pub enum Error {
     )]
     DeploymentDraining { requeue_after: Option<Duration> },
 
+    /// Restate returned a stale/incomplete view of registered deployments or services
+    /// (for example while a restarting node has not yet loaded its schema, restate#6063).
+    /// Cleanup is held and retried rather than acting on the missing entries.
+    #[error("Restate admin API returned stale deployment usage: {message}")]
+    StaleDeploymentUsage {
+        message: String,
+        requeue_after: Duration,
+        /// True when this pass changed the deployment identity (e.g. re-registered under a
+        /// new id), so `reconcile_status` must not preserve an earlier `Ready=True`.
+        identity_changed: bool,
+    },
+
     #[error("Knative Configuration is not ready: {message}")]
     ConfigurationNotReady {
         message: String,
@@ -140,6 +152,7 @@ impl Error {
             Error::DeploymentInUse { .. } => "DeploymentInUse",
             Error::DeletionDrainOverdue { .. } => "DeletionDrainOverdue",
             Error::DeploymentDraining { .. } => "DeploymentDraining",
+            Error::StaleDeploymentUsage { .. } => "StaleDeploymentUsage",
             Error::ConfigurationNotReady { .. } => "ConfigurationNotReady",
             Error::RouteNotReady { .. } => "RouteNotReady",
             Error::InvalidUrl { .. } => "InvalidUrl",
