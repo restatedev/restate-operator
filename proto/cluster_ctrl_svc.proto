@@ -1,0 +1,30 @@
+// Copyright (c) 2026 - Restate Software, Inc., Restate GmbH
+//
+// This file has been copied from https://github.com/restatedev/restate/blob/v1.8.2/crates/core/protobuf/cluster_ctrl_svc.proto
+//
+// Simplified version for operator use - only includes the GetClusterConfiguration and
+// SetClusterConfiguration RPCs. ClusterConfiguration is defined in node_ctl_svc.proto.
+
+syntax = "proto3";
+
+import "node_ctl_svc.proto";
+
+package restate.cluster_ctrl;
+
+service ClusterCtrlSvc {
+  rpc GetClusterConfiguration(GetClusterConfigurationRequest)
+      returns (GetClusterConfigurationResponse);
+
+  rpc SetClusterConfiguration(SetClusterConfigurationRequest)
+      returns (SetClusterConfigurationResponse);
+}
+
+message SetClusterConfigurationResponse {}
+message SetClusterConfigurationRequest {
+  restate.node_ctl_svc.ClusterConfiguration cluster_configuration = 1;
+}
+
+message GetClusterConfigurationRequest {}
+message GetClusterConfigurationResponse {
+  restate.node_ctl_svc.ClusterConfiguration cluster_configuration = 1;
+}

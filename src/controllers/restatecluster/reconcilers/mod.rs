@@ -4,6 +4,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 
 pub mod azure;
 pub mod compute;
+pub mod log_replication;
 pub mod network_policies;
 pub mod provisioning;
 mod quantity_parser;

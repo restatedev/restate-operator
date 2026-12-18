@@ -30,6 +30,10 @@ pub static RESTATE_CLUSTER_FINALIZER: &str = "clusters.restate.dev";
 )]
 #[kube(status = "RestateClusterStatus", shortname = "rsc")]
 #[serde(rename_all = "camelCase")]
+// Provisioning passes logReplication before any node can be asked, so the rule must hold up front.
+#[x_kube(validation = Rule::new(
+    "!has(self.cluster) || !has(self.cluster.logReplication) || 2 * self.cluster.logReplication - 1 <= (has(self.compute.replicas) ? self.compute.replicas : 1)"
+).message("spec.compute.replicas must be at least 2 * spec.cluster.logReplication - 1"))]
 pub struct RestateClusterSpec {
     /// clusterName sets the RESTATE_CLUSTER_NAME environment variable. Defaults to the object name.
     pub cluster_name: Option<String>,
@@ -44,7 +48,7 @@ pub struct RestateClusterSpec {
 }
 
 /// Cluster-wide configuration options
-#[derive(Deserialize, Serialize, Clone, Default, Debug, JsonSchema)]
+#[derive(Deserialize, Serialize, Clone, Default, Debug, KubeSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Cluster {
     /// Whether the operator should automatically provision the cluster.
@@ -52,6 +56,12 @@ pub struct Cluster {
     /// Defaults to false for backwards compatibility.
     #[serde(default)]
     pub auto_provision: bool,
+    /// logReplication is the number of nodes each log record is copied to. The operator raises a
+    /// running cluster to it once at least 2 * logReplication - 1 log-servers are ready.
+    /// It cannot be decreased. If unset, log replication is left alone.
+    #[schemars(range(min = 1, max = 255))]
+    #[x_kube(validation = Rule::new("self >= oldSelf").message("logReplication cannot be decreased"))]
+    pub log_replication: Option<i32>,
 }
 
 // Hoisted from the derived implementation so that we can restrict names to be valid namespace names
@@ -386,6 +396,17 @@ pub struct RestateClusterStatus {
     /// This is set to true after successful provisioning to avoid repeated provisioning attempts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provisioned: Option<bool>,
+    /// Cluster configuration the operator last read from the running cluster.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<RestateClusterObserved>,
+}
+
+/// Cluster configuration as read from the running cluster.
+#[derive(Deserialize, Serialize, Clone, Debug, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RestateClusterObserved {
+    /// The cluster's log replication, as last read.
+    pub log_replication: Option<i32>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Default, Debug, JsonSchema, PartialEq, Eq)]

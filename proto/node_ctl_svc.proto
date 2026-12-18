@@ -2,13 +2,21 @@
 //
 // This file has been copied from https://github.com/restatedev/restate/blob/0669ed286df5c890b3eefb981469ac0aa312f5cc/crates/core/protobuf/node_ctl_svc.proto
 //
-// Simplified version for operator use - only includes ProvisionCluster RPC
+// Simplified version for operator use - only includes the ProvisionCluster and GetIdent RPCs.
+// GetIdent, IdentResponse, NodeStatus and LogServerStatus are copied from
+// https://github.com/restatedev/restate/blob/v1.8.2/crates/core/protobuf/node_ctl_svc.proto
+// and crates/types/protobuf/restate/common.proto, keeping only the fields the operator reads.
 
 syntax = "proto3";
+
+import "google/protobuf/empty.proto";
 
 package restate.node_ctl_svc;
 
 service NodeCtlSvc {
+  // Get identity information from this node.
+  rpc GetIdent(google.protobuf.Empty) returns (IdentResponse);
+
   // Provision the Restate cluster on this node.
   rpc ProvisionCluster(ProvisionClusterRequest)
       returns (ProvisionClusterResponse);
@@ -55,4 +63,29 @@ message ClusterConfiguration {
 message ProvisionClusterResponse {
   bool dry_run = 1;
   ClusterConfiguration cluster_configuration = 2;
+}
+
+enum NodeStatus {
+  NodeStatus_UNKNOWN = 0;
+  ALIVE = 1;
+  STARTING_UP = 2;
+  SHUTTING_DOWN = 3;
+}
+
+enum LogServerStatus {
+  LogServerStatus_UNKNOWN = 0;
+  LogServerStatus_READY = 1;
+  LogServerStatus_STARTING_UP = 2;
+  LogServerStatus_FAILSAFE = 3;
+  LogServerStatus_STOPPING = 4;
+}
+
+message IdentResponse {
+  NodeStatus status = 1;
+  repeated string roles = 4;
+  LogServerStatus log_server_status = 8;
+  // Version of the running binary; empty on servers older than v1.8.2
+  string restate_version = 17;
+  // Set on log-servers that have joined, from v1.8.2
+  optional string storage_state = 19;
 }
