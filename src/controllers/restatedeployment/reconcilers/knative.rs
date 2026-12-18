@@ -257,6 +257,7 @@ pub async fn reconcile_knative(
         Some(&tag),
     )
     .await
+    .and_then(CleanupOutcome::held_as_error)
     {
         Ok(outcome) => outcome,
         Err(Error::StaleDeploymentUsage {
@@ -1141,14 +1142,6 @@ pub async fn cleanup_old_configurations(
         }
     }
 
-    if let Some((message, requeue_after)) = held_teardown {
-        return Err(Error::StaleDeploymentUsage {
-            message,
-            requeue_after,
-            identity_changed: false,
-        });
-    }
-
     // If there are active old deployments still draining but no removal is yet scheduled,
     // requeue on a short poll interval to detect drain completion promptly.
     if !blocking.is_empty() && next_removal.is_none() {
@@ -1165,6 +1158,7 @@ pub async fn cleanup_old_configurations(
         next_removal,
         unlisted_recheck,
         abandoned,
+        held: held_teardown,
     })
 }
 

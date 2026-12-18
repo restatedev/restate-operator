@@ -642,6 +642,7 @@ impl RestateDeployment {
                         Some(&versioned_name), // exclude the replicaset which may not be registered
                     )
                     .await
+                    .and_then(CleanupOutcome::held_as_error)
                     {
                         Ok(outcome) => {
                             // Only clamp to an unlisted-version re-check, never the 10s
@@ -861,6 +862,7 @@ impl RestateDeployment {
             Some(&versioned_name),
         )
         .await
+        .and_then(CleanupOutcome::held_as_error)
         {
             Ok(outcome) => outcome,
             Err(Error::StaleDeploymentUsage {
@@ -1719,50 +1721,9 @@ impl RestateDeployment {
             blocking,
             next_removal,
             abandoned,
+            held,
             ..
-        } = match cleanup_result {
-            Ok(outcome) => outcome,
-            Err(Error::StaleDeploymentUsage {
-                message,
-                mut requeue_after,
-                identity_changed,
-            }) => {
-                // A hold must not move an overdue drain back to `Draining`.
-                let phase = if self.drain_overdue() {
-                    DeletionPhase::Overdue
-                } else {
-                    DeletionPhase::Draining
-                };
-                self.report_deletion(
-                    &ctx,
-                    namespace,
-                    self.deletion_status(
-                        phase,
-                        format!(
-                            "Holding deletion while confirming missing Restate deployment: {message}"
-                        ),
-                        &[],
-                    ),
-                )
-                .await;
-
-                if self.spec.restate.delete_policy()
-                    == crate::resources::restatedeployments::DeletePolicy::Drain
-                    && self.spec.restate.drain_on_timeout()
-                        == crate::resources::restatedeployments::OnTimeout::Force
-                    && let Some(until_deadline) = self.until_drain_deadline()
-                {
-                    requeue_after = requeue_after.min(until_deadline.max(Duration::from_secs(1)));
-                }
-
-                return Err(Error::StaleDeploymentUsage {
-                    message,
-                    requeue_after,
-                    identity_changed,
-                });
-            }
-            Err(err) => return Err(err),
-        };
+        } = cleanup_result?;
 
         if !abandoned.is_empty() {
             let abandoned = describe_abandoned_versions(&abandoned);
@@ -1829,10 +1790,13 @@ impl RestateDeployment {
             )
             .await;
 
-            let requeue_after = Some(blocked_deletion_requeue(
-                self.blocked_for(),
-                self.until_drain_deadline(),
-            ));
+            // A held teardown needs its confirming `/query` sooner than the blocked backoff.
+            let mut requeue_after =
+                blocked_deletion_requeue(self.blocked_for(), self.until_drain_deadline());
+            if let Some((_, held_requeue)) = &held {
+                requeue_after = requeue_after.min(*held_requeue);
+            }
+            let requeue_after = Some(requeue_after);
 
             // Named versions and counts rather than the bare message: `reconcile` publishes
             // this as a Warning event, and it is the only place a stuck deletion explains
@@ -1849,6 +1813,42 @@ impl RestateDeployment {
             return Err(Error::DeploymentInUse {
                 blocked_by,
                 requeue_after,
+            });
+        }
+
+        if let Some((message, mut requeue_after)) = held {
+            // A hold must not move an overdue drain back to `Draining`.
+            let phase = if self.drain_overdue() {
+                DeletionPhase::Overdue
+            } else {
+                DeletionPhase::Draining
+            };
+            self.report_deletion(
+                &ctx,
+                namespace,
+                self.deletion_status(
+                    phase,
+                    format!(
+                        "Holding deletion while confirming missing Restate deployment: {message}"
+                    ),
+                    &[],
+                ),
+            )
+            .await;
+
+            if self.spec.restate.delete_policy()
+                == crate::resources::restatedeployments::DeletePolicy::Drain
+                && self.spec.restate.drain_on_timeout()
+                    == crate::resources::restatedeployments::OnTimeout::Force
+                && let Some(until_deadline) = self.until_drain_deadline()
+            {
+                requeue_after = requeue_after.min(until_deadline.max(Duration::from_secs(1)));
+            }
+
+            return Err(Error::StaleDeploymentUsage {
+                message,
+                requeue_after,
+                identity_changed: false,
             });
         }
 

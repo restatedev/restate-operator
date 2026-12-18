@@ -665,14 +665,6 @@ pub async fn cleanup_old_replicasets(
         }
     }
 
-    if let Some((message, requeue_after)) = held_teardown {
-        return Err(Error::StaleDeploymentUsage {
-            message,
-            requeue_after,
-            identity_changed: false,
-        });
-    }
-
     // If there are active old deployments still draining but no removal is yet scheduled,
     // requeue on a short poll interval to detect drain completion promptly.
     if !blocking.is_empty() && next_removal.is_none() {
@@ -689,6 +681,7 @@ pub async fn cleanup_old_replicasets(
         next_removal,
         unlisted_recheck,
         abandoned,
+        held: held_teardown,
     })
 }
 
@@ -1587,7 +1580,7 @@ mod tests {
             ] {
                 let harness = harness(vec![version("dp_old", Some(expired))], vec![version_hpa()]);
 
-                let err = cleanup_old_replicasets(
+                let outcome = cleanup_old_replicasets(
                     NAMESPACE,
                     &harness.ctx,
                     &harness.rs_api,
@@ -1598,15 +1591,69 @@ mod tests {
                     None,
                 )
                 .await
-                .expect_err("first omission must hold teardown");
+                .expect("a hold is part of the outcome");
 
-                assert!(matches!(err, Error::StaleDeploymentUsage { .. }), "{case}");
+                assert!(
+                    outcome.held.is_some(),
+                    "{case}: first omission must hold teardown"
+                );
                 assert_eq!(
                     harness.calls.matching(VERSION),
                     Vec::<String>::new(),
                     "{case}: neither HPA nor ReplicaSet scale is touched while unconfirmed"
                 );
+                assert!(
+                    matches!(
+                        outcome.held_as_error(),
+                        Err(Error::StaleDeploymentUsage { .. })
+                    ),
+                    "{case}: rollout callers still see the hold as StaleDeploymentUsage"
+                );
             }
+        }
+
+        /// While a deletion holds the teardown of an unlisted version, the versions that still
+        /// have invocations stay in the outcome, so the deletion status can name them.
+        #[tokio::test]
+        async fn held_deletion_still_reports_blocking_versions() {
+            let rsd = rsd(false, true);
+            let expired = chrono::Utc::now() - chrono::TimeDelta::seconds(60);
+            let mut active = version("dp_active", None);
+            active.metadata.name = Some("greeter-active".into());
+            active.metadata.uid = Some("rs-uid-2".into());
+            let harness = harness(vec![version("dp_old", Some(expired)), active], vec![]);
+            let usage = usage_of(
+                "dp_active",
+                DeploymentUsage {
+                    pinned_invocations: 2,
+                    ..Default::default()
+                },
+            );
+
+            let outcome = cleanup_old_replicasets(
+                NAMESPACE,
+                &harness.ctx,
+                &harness.rs_api,
+                RSD_UID,
+                &rsd,
+                CleanupMode::Deleting,
+                &usage,
+                None,
+            )
+            .await
+            .expect("a hold is part of the outcome");
+
+            let (message, _) = outcome.held.as_ref().expect("dp_old is held");
+            assert!(message.contains("dp_old"), "{message}");
+            assert_eq!(
+                outcome
+                    .blocking
+                    .iter()
+                    .map(|version| version.deployment_id.as_deref())
+                    .collect::<Vec<_>>(),
+                vec![Some("dp_active")],
+            );
+            assert_eq!(harness.calls.matching(VERSION), Vec::<String>::new());
         }
 
         /// Force deletion on a stale empty `/query` must still send `DELETE /deployments/{id}`
