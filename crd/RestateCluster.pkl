@@ -62,6 +62,11 @@ class Cluster {
   ///
   /// Default if undefined: `false`
   autoProvision: Boolean?
+
+  /// logReplication is the number of nodes each log record is copied to. The operator raises a running
+  /// cluster to it once at least 2 * logReplication - 1 log-servers are ready. It cannot be decreased.
+  /// If unset, log replication is left alone.
+  logReplication: Int(isBetween(1.0, 255.0))?
 }
 
 /// Compute configuration
@@ -289,6 +294,9 @@ class Storage {
 class Status {
   conditions: Listing<Condition>?
 
+  /// Cluster configuration the operator last read from the running cluster.
+  observed: Observed?
+
   /// Whether the cluster has been provisioned by the operator. This is set to true after successful
   /// provisioning to avoid repeated provisioning attempts.
   provisioned: Boolean?
@@ -312,4 +320,10 @@ class Condition {
 
   /// Type of the condition, known values are (`Ready`).
   type: String
+}
+
+/// Cluster configuration the operator last read from the running cluster.
+class Observed {
+  /// The cluster's log replication, as last read.
+  logReplication: Int?
 }

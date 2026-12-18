@@ -170,6 +170,7 @@ uses, disable the built-in feature first — otherwise your value will be silent
 | Field | Type | Description |
 |---|---|---|
 | `autoProvision` | `boolean` | If `true`, the operator will automatically provision the cluster via gRPC after pods are running. Defaults to `false`. |
+| `logReplication` | `integer` | Number of nodes each log record is copied to, 1 to 255. It cannot be decreased, and `compute.replicas` must be at least `2 * logReplication - 1`. |
 
 > ⚠️ **Important**: When `cluster.autoProvision` is set to `true`, you **must** disable all other forms of cluster provisioning:
 > - Set `auto-provision = false` in `spec.config`, or set the `RESTATE_AUTO_PROVISION=false` environment variable
@@ -184,6 +185,8 @@ When enabled, the operator will:
 3. Set `status.provisioned = true` to avoid repeated provisioning attempts
 
 This feature is particularly useful for Raft-based metadata clusters where manual provisioning was previously required.
+
+With `autoProvision`, `logReplication` is passed to provisioning. On a running cluster, the operator raises log replication to it once every node is alive and at least `2 * logReplication - 1` log-servers are ready (and `read-write`, from Restate v1.8.2). It reports the live value in `status.observed.logReplication`, read through each node's port 5122. Only node-scope replication (`{node: N}`) is managed.
 
 ---
 
