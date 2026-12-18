@@ -252,6 +252,24 @@ pub(crate) struct CleanupOutcome {
     /// Versions torn down while invocations were still in flight. Only a force deletion
     /// produces these.
     pub abandoned: Vec<BlockingVersion>,
+    /// A teardown deferred because `/query` omitted a registered version whose absence is not
+    /// yet confirmed: the message and the soonest re-check. The rest of the outcome is still
+    /// complete, so deletion can report the versions that block it while the hold lasts.
+    pub held: Option<(String, Duration)>,
+}
+
+impl CleanupOutcome {
+    /// The outcome, or the `StaleDeploymentUsage` error of its held teardown.
+    pub(crate) fn held_as_error(self) -> Result<Self> {
+        match self.held {
+            Some((message, requeue_after)) => Err(crate::Error::StaleDeploymentUsage {
+                message,
+                requeue_after,
+                identity_changed: false,
+            }),
+            None => Ok(self),
+        }
+    }
 }
 
 /// A version that cleanup could not remove because Restate still needs it.
