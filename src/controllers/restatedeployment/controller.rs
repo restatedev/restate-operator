@@ -1727,11 +1727,17 @@ impl RestateDeployment {
                 mut requeue_after,
                 identity_changed,
             }) => {
+                // A hold must not move an overdue drain back to `Draining`.
+                let phase = if self.drain_overdue() {
+                    DeletionPhase::Overdue
+                } else {
+                    DeletionPhase::Draining
+                };
                 self.report_deletion(
                     &ctx,
                     namespace,
                     self.deletion_status(
-                        DeletionPhase::Draining,
+                        phase,
                         format!(
                             "Holding deletion while confirming missing Restate deployment: {message}"
                         ),
