@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use kube::api::{Api, Patch, PatchParams};
 use kube::{Resource, ResourceExt};
@@ -14,7 +16,8 @@ use serde_json::json;
 use tracing::{debug, info};
 
 use crate::Result;
-use crate::controllers::restatedeployment::retry::backoff;
+use crate::controllers::restatedeployment::registration::Overwrite;
+use crate::controllers::restatedeployment::retry::{admin_retry_after, backoff, jitter};
 
 use crate::resources::restatedeployments::{DeletePolicy, OnTimeout, RestateDeployment};
 
@@ -239,8 +242,13 @@ pub(crate) fn blocked_deletion_requeue(
 pub(crate) struct CleanupOutcome {
     /// Versions Restate still needs, which cleanup therefore left alone.
     pub blocking: Vec<BlockingVersion>,
-    /// When the soonest drained-but-not-yet-due version comes up for removal.
+    /// When the soonest drained-but-not-yet-due version comes up for removal (or the short
+    /// active-drain poll interval when blocking versions exist).
     pub next_removal: Option<chrono::DateTime<chrono::Utc>>,
+    /// Soonest prompt re-check for a registered version omitted from `/query`. Kept separate
+    /// from `next_removal` so `DeploymentNotReady` can honor unlisted re-checks without
+    /// tightening stuck rollouts from 60s down to the 10s active-blocking poll.
+    pub unlisted_recheck: Option<chrono::DateTime<chrono::Utc>>,
     /// Versions torn down while invocations were still in flight. Only a force deletion
     /// produces these.
     pub abandoned: Vec<BlockingVersion>,
@@ -301,6 +309,348 @@ pub(crate) fn retain_for_rollback(
     revision_history_limit: i32,
 ) -> bool {
     !mode.is_deleting() && historic_count < revision_history_limit
+}
+
+/// Minimum drain delay (in seconds) applied when scheduling removal of a registered version
+/// that Restate's `/query` answer omitted. Leaves the default `drainDelaySeconds` (300s)
+/// unchanged while ensuring `drainDelaySeconds: 0` cannot schedule and scale down a version
+/// inside the same node-startup window (restate#6063).
+pub(crate) const MIN_UNLISTED_DRAIN_DELAY_SECONDS: i64 = 30;
+
+/// Base requeue interval for the initial prompt retries after a stale usage answer.
+pub(crate) const STALE_USAGE_REQUEUE_BASE: Duration = Duration::from_secs(10);
+
+/// How long persistent stale responses stay on the prompt 10s cadence before backing off
+/// onto the admin retry curve (30s..300s) to bound cluster query load.
+pub(crate) const STALE_USAGE_BACKOFF_AFTER: Duration = Duration::from_secs(30);
+
+/// Bounds for re-checking an unlisted registered version while waiting out its drain delay.
+const UNLISTED_RECHECK_MIN: Duration = Duration::from_secs(15);
+const UNLISTED_RECHECK_MAX: Duration = Duration::from_secs(300);
+
+/// Minimum elapsed time across distinct `/query` responses before allowing destructive
+/// teardown of an unlisted registered version whose drain deadline has already passed.
+pub(crate) const MISSING_CONFIRM_MIN: Duration = Duration::from_secs(10);
+
+/// Maximum age of a missing-deployment observation before it expires. Exceeds both the
+/// 5-minute admin retry ceiling and the 120-second HTTP timeout so a flapping genuinely-empty
+/// cluster still confirms, while an older unrelated restart cannot confirm a later incident.
+pub(crate) const MISSING_CONFIRM_MAX: Duration = Duration::from_secs(600);
+
+/// Minimum interval between amortized expiry sweeps in [`AbsenceTracker`].
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// When to next re-check a registered version that `/query` omitted while its drain deadline
+/// is still ahead.
+///
+/// The first re-check runs promptly (~15–18s) so a transient absence clears its
+/// `remove-version-at` annotation quickly. Subsequent checks halve the remaining wait
+/// (clamped to `[15s, 300s]` with jitter) so long drains poll at most ~every 5 minutes.
+pub(crate) fn unlisted_recheck_at(
+    now: chrono::DateTime<chrono::Utc>,
+    remove_at: chrono::DateTime<chrono::Utc>,
+    just_scheduled: bool,
+) -> chrono::DateTime<chrono::Utc> {
+    let Ok(remaining) = (remove_at - now).to_std() else {
+        return remove_at;
+    };
+    let base = if just_scheduled {
+        UNLISTED_RECHECK_MIN
+    } else {
+        (remaining / 2).clamp(UNLISTED_RECHECK_MIN, UNLISTED_RECHECK_MAX)
+    };
+    let delay = jitter(base).min(remaining);
+    let delta = chrono::TimeDelta::from_std(delay).unwrap_or_else(|_| remove_at - now);
+    now.checked_add_signed(delta)
+        .unwrap_or(remove_at)
+        .min(remove_at)
+}
+
+/// Result of querying Restate's `/query` usage endpoint, tagged with a monotonically unique
+/// `query_id` so one snapshot can never satisfy its own multi-pass absence confirmation.
+#[derive(Debug, Clone)]
+pub(crate) struct DeploymentUsageSnapshot {
+    pub map: DeploymentUsageMap,
+    pub query_id: u64,
+}
+
+impl DeploymentUsageSnapshot {
+    pub(crate) fn from_map(map: DeploymentUsageMap) -> Self {
+        Self {
+            map,
+            query_id: NEXT_QUERY_ID.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+/// Whether a deployment id's absence from `/query` has been confirmed across distinct
+/// snapshots over [`MISSING_CONFIRM_MIN`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AbsenceConfirmation {
+    Hold { requeue_after: Duration },
+    Confirmed,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FirstMissing {
+    observed_at: Instant,
+    query_id: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StaleBackoff {
+    first_seen: Instant,
+    last_seen: Instant,
+}
+
+#[derive(Default)]
+struct AbsenceTrackerState {
+    /// Per `rsd_uid`, maps omitted `deployment_id` -> when/which query first saw it absent.
+    missing_by_uid: HashMap<String, HashMap<String, FirstMissing>>,
+    /// Per `rsd_uid`, when consecutive stale-usage holds began and last fired (for bounded backoff).
+    stale_since_by_uid: HashMap<String, StaleBackoff>,
+    last_sweep: Option<Instant>,
+}
+
+/// Per-`RestateDeployment` confirmation and stale-backoff tracker.
+///
+/// Tracks omitted deployment ids across distinct `/query` snapshots (handling both empty and
+/// partial stale answers) and bounds retry load if Restate stays stale for an extended time.
+/// Cleared on healthy reconciles, fast-path hits, stale-registration proofs, and deletion
+/// completion.
+#[derive(Default)]
+pub(crate) struct AbsenceTracker {
+    state: Mutex<AbsenceTrackerState>,
+}
+
+impl AbsenceTracker {
+    /// Clear all missing-deployment observations for `rsd_uid` (for example when registration
+    /// proves a snapshot was stale, or on a healthy fast-path hit). Leaves `stale_since`
+    /// untouched so persistent stale-registration retries still back off.
+    pub(crate) fn clear_missing(&self, rsd_uid: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.missing_by_uid.remove(rsd_uid);
+    }
+
+    /// Clear missing observations for every deployment id present in `deployments`.
+    /// Called once per snapshot before the cleanup loop so an early `StaleDeploymentUsage`
+    /// return on one version cannot prevent clearing later versions that were present.
+    pub(crate) fn clear_present_in(&self, rsd_uid: &str, deployments: &DeploymentUsageMap) {
+        if deployments.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = state.missing_by_uid.get_mut(rsd_uid) {
+            entries.retain(|id, _| !deployments.contains_key(id));
+            if entries.is_empty() {
+                state.missing_by_uid.remove(rsd_uid);
+            }
+        }
+    }
+
+    /// Clear the persistent-stale backoff timer on a healthy reconcile.
+    pub(crate) fn clear_stale(&self, rsd_uid: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stale_since_by_uid.remove(rsd_uid);
+    }
+
+    /// Clear all state for `rsd_uid` (used when deletion finishes or on a healthy fast path).
+    pub(crate) fn clear_all(&self, rsd_uid: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.missing_by_uid.remove(rsd_uid);
+        state.stale_since_by_uid.remove(rsd_uid);
+    }
+
+    /// Record a stale-usage retry for `rsd_uid` and return `(requeue_after, persisted)`.
+    ///
+    /// Prompt (~10–12s, `persisted = false`) for brief restarts (< [`STALE_USAGE_BACKOFF_AFTER`]),
+    /// transitioning onto `admin_retry_after` (30s..300s, `persisted = true`) once staleness
+    /// persists so large clusters do not hammer `/query` indefinitely and `confirm_latest` can
+    /// escalate a genuinely missing service to `NotLatest`.
+    pub(crate) fn stale_requeue_after(&self, rsd_uid: &str, now: Instant) -> (Duration, bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::maybe_sweep(&mut state, now);
+
+        let entry = state
+            .stale_since_by_uid
+            .entry(rsd_uid.to_owned())
+            .and_modify(|entry| entry.last_seen = now)
+            .or_insert(StaleBackoff {
+                first_seen: now,
+                last_seen: now,
+            });
+        let stale_for = now.saturating_duration_since(entry.first_seen);
+
+        if stale_for < STALE_USAGE_BACKOFF_AFTER {
+            (jitter(STALE_USAGE_REQUEUE_BASE), false)
+        } else {
+            (admin_retry_after(stale_for), true)
+        }
+    }
+
+    /// Observe that `deployment_id` was absent from query `query_id` at `now`.
+    ///
+    /// Confirmation requires a **different** `query_id` at least [`MISSING_CONFIRM_MIN`]
+    /// later (and within [`MISSING_CONFIRM_MAX`]), so a single slow reconcile pass can never
+    /// confirm its own snapshot.
+    pub(crate) fn observe_missing(
+        &self,
+        rsd_uid: &str,
+        deployment_id: &str,
+        query_id: u64,
+        now: Instant,
+    ) -> AbsenceConfirmation {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::maybe_sweep(&mut state, now);
+
+        let entries = state.missing_by_uid.entry(rsd_uid.to_owned()).or_default();
+        match entries.get(deployment_id).copied() {
+            Some(first)
+                if now.saturating_duration_since(first.observed_at) <= MISSING_CONFIRM_MAX =>
+            {
+                if first.query_id == query_id {
+                    return AbsenceConfirmation::Hold {
+                        requeue_after: jitter(MISSING_CONFIRM_MIN),
+                    };
+                }
+                let elapsed = now.saturating_duration_since(first.observed_at);
+                if elapsed < MISSING_CONFIRM_MIN {
+                    let remaining = (MISSING_CONFIRM_MIN - elapsed).max(Duration::from_secs(1));
+                    AbsenceConfirmation::Hold {
+                        requeue_after: jitter(remaining),
+                    }
+                } else {
+                    AbsenceConfirmation::Confirmed
+                }
+            }
+            _ => {
+                entries.insert(
+                    deployment_id.to_owned(),
+                    FirstMissing {
+                        observed_at: now,
+                        query_id,
+                    },
+                );
+                AbsenceConfirmation::Hold {
+                    requeue_after: jitter(MISSING_CONFIRM_MIN),
+                }
+            }
+        }
+    }
+
+    fn maybe_sweep(state: &mut AbsenceTrackerState, now: Instant) {
+        if state
+            .last_sweep
+            .is_some_and(|last| now.saturating_duration_since(last) < SWEEP_INTERVAL)
+        {
+            return;
+        }
+        state.last_sweep = Some(now);
+        state.missing_by_uid.retain(|_, entries| {
+            entries.retain(|_, first| {
+                now.saturating_duration_since(first.observed_at) <= MISSING_CONFIRM_MAX
+            });
+            !entries.is_empty()
+        });
+        state.stale_since_by_uid.retain(|_, entry| {
+            now.saturating_duration_since(entry.last_seen) <= MISSING_CONFIRM_MAX
+        });
+    }
+}
+
+/// Whether registering the current version proved that the `/query` usage map was stale.
+///
+/// Registration goes through Restate's metadata store: returning the same deployment id we
+/// already had recorded, or returning HTTP 200 (`Unchanged`) on a non-overwriting request,
+/// both prove Restate held that deployment before the call. If the `/query` map omitted it,
+/// the `/query` answer came from a stale schema (e.g. a restarting node, restate#6063).
+pub(super) fn answer_was_stale(
+    recorded_id: Option<&str>,
+    registered_id: &str,
+    already_existed: bool,
+    overwrite: Overwrite,
+    deployments: &DeploymentUsageMap,
+) -> bool {
+    !deployments.contains_key(registered_id)
+        && (recorded_id == Some(registered_id) || (already_existed && overwrite == Overwrite::No))
+}
+
+/// Shared cleanup decision for a single old version (ReplicaSet or Knative Configuration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionCleanupDecision {
+    /// Restate still needs this version: keep it running and drop any removal deadline.
+    Keep(DeploymentUsage),
+    /// Nothing needs it and no deadline is stamped: stamp `remove-version-at` for
+    /// `delay_seconds` from now. `unlisted` is true when Restate's answer omitted its id.
+    Schedule { delay_seconds: i64, unlisted: bool },
+    /// Deadline is already stamped and still ahead.
+    Wait {
+        remove_at: chrono::DateTime<chrono::Utc>,
+        unlisted: bool,
+    },
+    /// Ready to scale down / retain for rollback / delete.
+    /// `deregister` is true when Restate should receive `DELETE /deployments/{id}?force=true`.
+    TearDown {
+        deregister: bool,
+        usage: Option<DeploymentUsage>,
+    },
+}
+
+/// Decide what cleanup should do with one owned version.
+///
+/// Unlike v3.2/v3.3, a registered version (`recorded_id.is_some()`) omitted from `/query` no
+/// longer bypasses `drainDelaySeconds`: it enters the normal `Schedule -> Wait -> TearDown`
+/// lifecycle with at least [`MIN_UNLISTED_DRAIN_DELAY_SECONDS`]. Only never-registered
+/// versions (`recorded_id.is_none()`) and `ForceDeleting` tear down immediately. In
+/// `ForceDeleting`, any version with a recorded id is always deregistered from Restate (404
+/// is ignored) so a stale empty `/query` cannot leak registrations.
+pub(crate) fn plan_version_cleanup(
+    recorded_id: Option<&str>,
+    usage: Option<DeploymentUsage>,
+    remove_at: Option<chrono::DateTime<chrono::Utc>>,
+    mode: CleanupMode,
+    drain_delay_seconds: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> VersionCleanupDecision {
+    if mode.skips_drain_delay() {
+        return VersionCleanupDecision::TearDown {
+            deregister: recorded_id.is_some(),
+            usage,
+        };
+    }
+
+    if let Some(usage) = usage.filter(|u| u.is_active(mode)) {
+        return VersionCleanupDecision::Keep(usage);
+    }
+
+    if recorded_id.is_none() {
+        return VersionCleanupDecision::TearDown {
+            deregister: false,
+            usage: None,
+        };
+    }
+
+    let unlisted = usage.is_none();
+    match remove_at {
+        Some(remove_at) if remove_at < now => VersionCleanupDecision::TearDown {
+            deregister: !unlisted,
+            usage,
+        },
+        Some(remove_at) => VersionCleanupDecision::Wait {
+            remove_at,
+            unlisted,
+        },
+        None => VersionCleanupDecision::Schedule {
+            delay_seconds: if unlisted {
+                drain_delay_seconds.max(MIN_UNLISTED_DRAIN_DELAY_SECONDS)
+            } else {
+                drain_delay_seconds
+            },
+            unlisted,
+        },
+    }
 }
 
 /// When a superseded version may be torn down.
@@ -800,6 +1150,305 @@ mod tests {
         // retaining here would skip the deregistration below it and leak the registration
         assert!(!retain_for_rollback(CleanupMode::Deleting, 0, 10));
         assert!(!retain_for_rollback(CleanupMode::Deleting, 9, 10));
+    }
+
+    #[test]
+    fn plan_version_cleanup_follows_the_decision_table() {
+        let now = chrono::Utc::now();
+        let later = now + chrono::TimeDelta::seconds(300);
+        let earlier = now - chrono::TimeDelta::seconds(60);
+        let drained = usage(false, 0, 0);
+        let active = usage(true, 0, 0);
+
+        let cases = [
+            (
+                "never registered removes immediately without deregistering",
+                None,
+                None,
+                None,
+                CleanupMode::Rollout,
+                300,
+                VersionCleanupDecision::TearDown {
+                    deregister: false,
+                    usage: None,
+                },
+            ),
+            (
+                "active version is kept even with a past deadline",
+                Some("dp_v1"),
+                Some(active),
+                Some(earlier),
+                CleanupMode::Rollout,
+                300,
+                VersionCleanupDecision::Keep(active),
+            ),
+            (
+                "listed drained version schedules with configured drain delay",
+                Some("dp_v1"),
+                Some(drained),
+                None,
+                CleanupMode::Rollout,
+                0,
+                VersionCleanupDecision::Schedule {
+                    delay_seconds: 0,
+                    unlisted: false,
+                },
+            ),
+            (
+                "unlisted registered version schedules with at least the minimum unlisted floor",
+                Some("dp_v1"),
+                None,
+                None,
+                CleanupMode::Rollout,
+                0,
+                VersionCleanupDecision::Schedule {
+                    delay_seconds: MIN_UNLISTED_DRAIN_DELAY_SECONDS,
+                    unlisted: true,
+                },
+            ),
+            (
+                "unlisted registered version keeps a larger configured drain delay",
+                Some("dp_v1"),
+                None,
+                None,
+                CleanupMode::Rollout,
+                300,
+                VersionCleanupDecision::Schedule {
+                    delay_seconds: 300,
+                    unlisted: true,
+                },
+            ),
+            (
+                "unlisted registered version waits until its deadline",
+                Some("dp_v1"),
+                None,
+                Some(later),
+                CleanupMode::Rollout,
+                300,
+                VersionCleanupDecision::Wait {
+                    remove_at: later,
+                    unlisted: true,
+                },
+            ),
+            (
+                "unlisted registered version tears down after deadline without deregistering",
+                Some("dp_v1"),
+                None,
+                Some(earlier),
+                CleanupMode::Rollout,
+                300,
+                VersionCleanupDecision::TearDown {
+                    deregister: false,
+                    usage: None,
+                },
+            ),
+            (
+                "listed drained version tears down after deadline with deregistration",
+                Some("dp_v1"),
+                Some(drained),
+                Some(earlier),
+                CleanupMode::Rollout,
+                300,
+                VersionCleanupDecision::TearDown {
+                    deregister: true,
+                    usage: Some(drained),
+                },
+            ),
+            (
+                "force deletion still deregisters a recorded id even when omitted from /query",
+                Some("dp_v1"),
+                None,
+                Some(later),
+                CleanupMode::ForceDeleting,
+                300,
+                VersionCleanupDecision::TearDown {
+                    deregister: true,
+                    usage: None,
+                },
+            ),
+            (
+                "force deletion does not deregister a never-registered version",
+                None,
+                None,
+                None,
+                CleanupMode::ForceDeleting,
+                300,
+                VersionCleanupDecision::TearDown {
+                    deregister: false,
+                    usage: None,
+                },
+            ),
+        ];
+
+        for (case, recorded_id, u, remove_at, mode, delay, expected) in cases {
+            assert_eq!(
+                plan_version_cleanup(recorded_id, u, remove_at, mode, delay, now),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn unlisted_recheck_runs_promptly_first_then_backs_off_toward_deadline() {
+        let now = chrono::Utc::now();
+        let remove_at = now + chrono::TimeDelta::seconds(300);
+
+        let first = unlisted_recheck_at(now, remove_at, true);
+        let first_wait = (first - now).to_std().expect("future recheck");
+        assert!(
+            first_wait >= UNLISTED_RECHECK_MIN && first_wait <= UNLISTED_RECHECK_MIN.mul_f64(1.2),
+            "initial re-check should be ~15-18s, got {first_wait:?}"
+        );
+
+        let later = unlisted_recheck_at(now, remove_at, false);
+        let later_wait = (later - now).to_std().expect("future recheck");
+        assert!(
+            later_wait >= Duration::from_secs(150) && later_wait <= Duration::from_secs(180),
+            "subsequent re-check halves remaining time with jitter, got {later_wait:?}"
+        );
+
+        let near_deadline = now + chrono::TimeDelta::seconds(5);
+        assert_eq!(
+            unlisted_recheck_at(now, near_deadline, true),
+            near_deadline,
+            "never overshoots remove_at"
+        );
+    }
+
+    #[test]
+    fn absence_tracker_requires_distinct_query_id_and_backs_off_persistent_staleness() {
+        let tracker = AbsenceTracker::default();
+        let t0 = Instant::now();
+
+        // First observation holds.
+        assert!(matches!(
+            tracker.observe_missing("uid-1", "dp_a", 1, t0),
+            AbsenceConfirmation::Hold { requeue_after }
+                if requeue_after >= MISSING_CONFIRM_MIN
+        ));
+        // The SAME query_id must NEVER confirm itself, even if K8s operations took > 10s.
+        assert!(matches!(
+            tracker.observe_missing("uid-1", "dp_a", 1, t0 + Duration::from_secs(30)),
+            AbsenceConfirmation::Hold { .. }
+        ));
+        // A distinct query_id before MISSING_CONFIRM_MIN still holds.
+        assert!(matches!(
+            tracker.observe_missing("uid-1", "dp_a", 2, t0 + Duration::from_secs(4)),
+            AbsenceConfirmation::Hold { requeue_after }
+                if requeue_after >= Duration::from_secs(6)
+        ));
+        // A distinct query_id at/after MISSING_CONFIRM_MIN confirms dp_a, while unrelated dp_b
+        // still holds on its own first observation.
+        assert_eq!(
+            tracker.observe_missing("uid-1", "dp_a", 3, t0 + MISSING_CONFIRM_MIN),
+            AbsenceConfirmation::Confirmed,
+        );
+        assert!(matches!(
+            tracker.observe_missing("uid-1", "dp_b", 3, t0 + MISSING_CONFIRM_MIN),
+            AbsenceConfirmation::Hold { .. }
+        ));
+        // Stays confirmed across admin backoff delays within MISSING_CONFIRM_MAX.
+        assert_eq!(
+            tracker.observe_missing("uid-1", "dp_a", 4, t0 + Duration::from_secs(420)),
+            AbsenceConfirmation::Confirmed,
+        );
+        // Seeing dp_a listed again clears only dp_a, forcing re-confirmation if it vanishes later.
+        let listed_a = DeploymentUsageMap::from([("dp_a".into(), usage(true, 0, 0))]);
+        tracker.clear_present_in("uid-1", &listed_a);
+        assert!(matches!(
+            tracker.observe_missing("uid-1", "dp_a", 5, t0 + Duration::from_secs(425)),
+            AbsenceConfirmation::Hold { .. }
+        ));
+        // clear_missing (e.g. stale registration proof) invalidates all missing ids for uid-1.
+        tracker.clear_missing("uid-1");
+        assert!(matches!(
+            tracker.observe_missing("uid-1", "dp_b", 6, t0 + Duration::from_secs(430)),
+            AbsenceConfirmation::Hold { .. }
+        ));
+        // An observation older than MISSING_CONFIRM_MAX expires and must re-confirm.
+        assert!(matches!(
+            tracker.observe_missing(
+                "uid-1",
+                "dp_b",
+                7,
+                t0 + Duration::from_secs(430) + MISSING_CONFIRM_MAX + Duration::from_secs(1),
+            ),
+            AbsenceConfirmation::Hold { .. }
+        ));
+
+        // Persistent stale retries start prompt (~10s), reach the 300s ceiling without
+        // resetting at 600s, and reset only on a healthy reconcile.
+        let (prompt, persisted) = tracker.stale_requeue_after("uid-1", t0);
+        assert!(!persisted);
+        assert!(
+            prompt >= STALE_USAGE_REQUEUE_BASE && prompt <= STALE_USAGE_REQUEUE_BASE.mul_f64(1.2),
+            "initial stale retry should be ~10-12s, got {prompt:?}"
+        );
+        let (backed_off, persisted) =
+            tracker.stale_requeue_after("uid-1", t0 + STALE_USAGE_BACKOFF_AFTER);
+        assert!(persisted);
+        assert!(
+            backed_off >= Duration::from_secs(30),
+            "persistent stale retry should back off to >=30s, got {backed_off:?}"
+        );
+        let _ = tracker.stale_requeue_after("uid-1", t0 + Duration::from_secs(500));
+        let _ = tracker.stale_requeue_after("uid-1", t0 + Duration::from_secs(900));
+        let (at_ceiling, persisted) =
+            tracker.stale_requeue_after("uid-1", t0 + Duration::from_secs(1300));
+        assert!(persisted);
+        assert!(
+            at_ceiling >= Duration::from_secs(300),
+            "persistent stale retries must reach 300s ceiling without expiring, got {at_ceiling:?}"
+        );
+        tracker.clear_stale("uid-1");
+        let (reset, persisted) =
+            tracker.stale_requeue_after("uid-1", t0 + Duration::from_secs(1310));
+        assert!(!persisted);
+        assert!(
+            reset >= STALE_USAGE_REQUEUE_BASE && reset <= STALE_USAGE_REQUEUE_BASE.mul_f64(1.2),
+            "healthy reconcile resets stale backoff, got {reset:?}"
+        );
+    }
+
+    #[test]
+    fn answer_was_stale_catches_both_matching_id_and_http_200_unchanged() {
+        let empty = DeploymentUsageMap::new();
+        let listed = DeploymentUsageMap::from([("dp_v1".into(), usage(false, 0, 0))]);
+
+        assert!(answer_was_stale(
+            Some("dp_v1"),
+            "dp_v1",
+            false,
+            Overwrite::No,
+            &empty
+        ));
+        // HTTP 200 on force=false catches staleness even when recorded_id was missing
+        assert!(answer_was_stale(None, "dp_v1", true, Overwrite::No, &empty));
+        // genuinely new deployment (201 Created) is not stale
+        assert!(!answer_was_stale(
+            None,
+            "dp_v1",
+            false,
+            Overwrite::No,
+            &empty
+        ));
+        // listed in /query is not stale
+        assert!(!answer_was_stale(
+            Some("dp_v1"),
+            "dp_v1",
+            true,
+            Overwrite::No,
+            &listed
+        ));
+        // promote (force=true) returning HTTP 200 for a different id is not stale
+        assert!(!answer_was_stale(
+            Some("dp_v0"),
+            "dp_v1",
+            true,
+            Overwrite::Yes,
+            &empty
+        ));
     }
 
     #[test]

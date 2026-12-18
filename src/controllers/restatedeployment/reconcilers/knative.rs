@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, DeleteParams, PartialObjectMetaExt, Patch, PatchParams, PropagationPolicy};
@@ -11,9 +11,10 @@ use url::Url;
 
 use crate::controllers::owned_annotations;
 use crate::controllers::restatedeployment::cleanup::{
-    BlockingVersion, CleanupMode, CleanupOutcome, DeploymentUsageMap,
-    RESTATE_REMOVE_VERSION_AT_ANNOTATION, retain_for_rollback, schedule_version_removal,
-    unschedule_version_removal,
+    AbsenceConfirmation, BlockingVersion, CleanupMode, CleanupOutcome, DeploymentUsageMap,
+    DeploymentUsageSnapshot, RESTATE_REMOVE_VERSION_AT_ANNOTATION, VersionCleanupDecision,
+    answer_was_stale, plan_version_cleanup, retain_for_rollback, schedule_version_removal,
+    unlisted_recheck_at, unschedule_version_removal,
 };
 use crate::controllers::restatedeployment::controller::{
     Context, RESTATE_DEPLOYMENT_ID_ANNOTATION, propagated_labels,
@@ -224,7 +225,10 @@ pub async fn reconcile_knative(
     let rsd_uid = rsd
         .uid()
         .ok_or_else(|| Error::InvalidRestateConfig("RestateDeployment must have UID".into()))?;
+    ctx.absence_tracker
+        .clear_present_in(&rsd_uid, &deployments.map);
 
+    let prev_status_id = status.deployment_id.clone();
     // Registers, promotes, or leaves alone as Restate's routing requires, annotating the
     // Configuration with the resulting deployment id.
     let deployment_id = register_or_promote_deployment(
@@ -234,15 +238,16 @@ pub async fn reconcile_knative(
         &rsd_uid,
         &config,
         &route,
-        &deployments,
+        &deployments.map,
     )
     .await?;
     trace!(deployment_id = %deployment_id, "Deployment registered/looked up");
 
+    let identity_changed = prev_status_id.as_deref() != Some(deployment_id.as_str());
     status.deployment_id = Some(deployment_id);
 
     // Cleanup old Configurations (mirrors ReplicaSet cleanup pattern)
-    let outcome = cleanup_old_configurations(
+    let outcome = match cleanup_old_configurations(
         namespace,
         ctx,
         &rsd_uid,
@@ -251,8 +256,24 @@ pub async fn reconcile_knative(
         &deployments,
         Some(&tag),
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(Error::StaleDeploymentUsage {
+            message,
+            requeue_after,
+            identity_changed: cleanup_changed,
+        }) => {
+            return Err(Error::StaleDeploymentUsage {
+                message,
+                requeue_after,
+                identity_changed: identity_changed || cleanup_changed,
+            });
+        }
+        Err(err) => return Err(err),
+    };
 
+    ctx.absence_tracker.clear_stale(&rsd_uid);
     Ok(outcome.next_removal)
 }
 
@@ -744,7 +765,39 @@ async fn register_or_promote_deployment(
     // reconcile plan a promotion rather than repeating this same plain registration.
     annotate_configuration(ctx, namespace, config, &registered.id).await?;
 
-    registration::confirm_latest(ctx, &rsd.spec.restate.register, &registered).await?;
+    let identity_changed = rsd.status.as_ref().and_then(|s| s.deployment_id.as_deref())
+        != Some(registered.id.as_str());
+
+    if answer_was_stale(
+        recorded_id.map(String::as_str),
+        &registered.id,
+        registered.already_existed,
+        action.overwrite(),
+        deployments,
+    ) {
+        ctx.absence_tracker.clear_missing(rsd_uid);
+        let (requeue_after, _) = ctx
+            .absence_tracker
+            .stale_requeue_after(rsd_uid, Instant::now());
+        return Err(Error::StaleDeploymentUsage {
+            message: format!(
+                "Restate's deployment usage answer omits deployment {}, which re-registering returned again; holding cleanup of old Configurations of {} in namespace {namespace}",
+                registered.id,
+                rsd.name_any(),
+            ),
+            requeue_after,
+            identity_changed,
+        });
+    }
+
+    registration::confirm_latest(
+        ctx,
+        &rsd.spec.restate.register,
+        &registered,
+        rsd_uid,
+        identity_changed,
+    )
+    .await?;
 
     if let registration::RegistrationAction::Promote { superseded_by } = &action {
         ctx.recorder
@@ -834,7 +887,7 @@ pub async fn cleanup_old_configurations(
     rsd_uid: &str,
     rsd: &RestateDeployment,
     mode: CleanupMode,
-    deployments: &DeploymentUsageMap,
+    deployments: &DeploymentUsageSnapshot,
     active_tag: Option<&str>,
 ) -> Result<CleanupOutcome> {
     // Use reflector cache instead of API list() call
@@ -897,12 +950,38 @@ pub async fn cleanup_old_configurations(
     let mut abandoned = Vec::new();
     // Keep track of how many zero-scaled configurations there are (for revision history limit)
     let mut historic_count = 0;
-    let mut next_removal = None;
+    let mut next_removal: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut unlisted_recheck: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut held_teardown: Option<(String, Duration)> = None;
 
     let now = chrono::Utc::now();
+    let pass_instant = Instant::now();
+    let config_api: Api<Configuration> = Api::namespaced(ctx.client.clone(), namespace);
+    ctx.absence_tracker
+        .clear_present_in(rsd_uid, &deployments.map);
 
-    for config in configurations {
+    for mut config in configurations {
         let config_name = config.name_any();
+
+        // Verify against live Kubernetes state before taking any destructive action on an
+        // apparently never-registered Configuration (including during force deletion), in
+        // case the reflector has not yet observed the deployment-id annotation. Skip the live
+        // GET when the Configuration would simply be retained in revision history.
+        if !config
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key(RESTATE_DEPLOYMENT_ID_ANNOTATION))
+        {
+            let would_noop = !mode.skips_drain_delay()
+                && retain_for_rollback(mode, historic_count, rsd.spec.revision_history_limit);
+            if !would_noop {
+                match config_api.get_opt(&config_name).await? {
+                    Some(live_config) if live_config.uid() == config.uid() => config = live_config,
+                    _ => continue,
+                }
+            }
+        }
 
         let config_deployment_id = config
             .metadata
@@ -910,24 +989,8 @@ pub async fn cleanup_old_configurations(
             .as_ref()
             .and_then(|a| a.get(RESTATE_DEPLOYMENT_ID_ANNOTATION));
 
-        // Skip active deployments
-        let deployment = config_deployment_id
-            .and_then(|config_deployment_id| deployments.get(config_deployment_id).copied());
-        let deployment_exists = deployment.is_some();
-
-        if let Some(usage) = deployment.filter(|usage| usage.is_active(mode)) {
-            blocking.push(BlockingVersion {
-                deployment_id: config_deployment_id.cloned(),
-                name: config_name.clone(),
-                usage,
-            });
-
-            // it was scheduled for removal but looks active again, so reset the timer
-            let config_api: Api<Configuration> = Api::namespaced(ctx.client.clone(), namespace);
-            unschedule_version_removal(&config_api, &config).await?;
-
-            continue;
-        }
+        let usage = config_deployment_id
+            .and_then(|config_deployment_id| deployments.map.get(config_deployment_id).copied());
 
         let current_remove_at = config
             .metadata
@@ -940,19 +1003,79 @@ pub async fn cleanup_old_configurations(
                     .ok()
             });
 
-        // a force deletion doesn't wait out the drain delay, so every version it gets
-        // this far with is due for removal now
-        let current_remove_at_in_past =
-            current_remove_at.is_some_and(|c| c < now) || mode.skips_drain_delay();
-
-        match (
+        let decision = plan_version_cleanup(
+            config_deployment_id.map(String::as_str),
+            usage,
             current_remove_at,
-            current_remove_at_in_past,
-            deployment_exists,
-        ) {
-            (_, true, _) | (_, _, false) => {
-                // we are past the remove-at time, or the endpoint was removed by other means; can now delete it (subject to the history limit)
-                if retain_for_rollback(mode, historic_count, rsd.spec.revision_history_limit) {
+            mode,
+            rsd.spec.restate.drain_delay_seconds(),
+            now,
+        );
+
+        match decision {
+            VersionCleanupDecision::Keep(usage) => {
+                blocking.push(BlockingVersion {
+                    deployment_id: config_deployment_id.cloned(),
+                    name: config_name.clone(),
+                    usage,
+                });
+
+                // it was scheduled for removal but looks active again, so reset the timer
+                unschedule_version_removal(&config_api, &config).await?;
+            }
+            VersionCleanupDecision::Schedule {
+                delay_seconds,
+                unlisted,
+            } => {
+                if unlisted && let Some(id) = config_deployment_id {
+                    let _ = ctx.absence_tracker.observe_missing(
+                        rsd_uid,
+                        id,
+                        deployments.query_id,
+                        pass_instant,
+                    );
+                }
+
+                let remove_at =
+                    schedule_version_removal(&config_api, namespace, &config_name, delay_seconds)
+                        .await?;
+                let wake_at = if unlisted {
+                    let recheck = unlisted_recheck_at(chrono::Utc::now(), remove_at, true);
+                    unlisted_recheck =
+                        Some(unlisted_recheck.map_or(recheck, |soonest| soonest.min(recheck)));
+                    recheck
+                } else {
+                    remove_at
+                };
+                next_removal = Some(next_removal.map_or(wake_at, |soonest| soonest.min(wake_at)));
+            }
+            VersionCleanupDecision::Wait {
+                remove_at,
+                unlisted,
+            } => {
+                if unlisted && let Some(id) = config_deployment_id {
+                    let _ = ctx.absence_tracker.observe_missing(
+                        rsd_uid,
+                        id,
+                        deployments.query_id,
+                        pass_instant,
+                    );
+                }
+
+                let wake_at = if unlisted {
+                    let recheck = unlisted_recheck_at(now, remove_at, false);
+                    unlisted_recheck =
+                        Some(unlisted_recheck.map_or(recheck, |soonest| soonest.min(recheck)));
+                    recheck
+                } else {
+                    remove_at
+                };
+                next_removal = Some(next_removal.map_or(wake_at, |soonest| soonest.min(wake_at)));
+            }
+            VersionCleanupDecision::TearDown { deregister, usage } => {
+                let will_retain =
+                    retain_for_rollback(mode, historic_count, rsd.spec.revision_history_limit);
+                if will_retain {
                     historic_count += 1;
                     trace!(
                         "Keeping old Configuration {} in namespace {namespace} (within revision history limit: {}/{})",
@@ -961,7 +1084,24 @@ pub async fn cleanup_old_configurations(
                     continue;
                 }
 
-                if let Some(usage) = deployment.filter(|usage| usage.in_flight_invocations() > 0) {
+                if !mode.skips_drain_delay()
+                    && usage.is_none()
+                    && let Some(id) = config_deployment_id
+                    && let AbsenceConfirmation::Hold { requeue_after } = ctx
+                        .absence_tracker
+                        .observe_missing(rsd_uid, id, deployments.query_id, pass_instant)
+                {
+                    let msg = format!(
+                        "Restate's deployment usage query omits deployment {id}; holding teardown of Configuration {config_name} in namespace {namespace} until absence is confirmed"
+                    );
+                    held_teardown = match held_teardown {
+                        Some((_, prev_wait)) if prev_wait <= requeue_after => held_teardown,
+                        _ => Some((msg, requeue_after)),
+                    };
+                    continue;
+                }
+
+                if let Some(usage) = usage.filter(|usage| usage.in_flight_invocations() > 0) {
                     abandoned.push(BlockingVersion {
                         deployment_id: config_deployment_id.cloned(),
                         name: config_name.clone(),
@@ -969,8 +1109,9 @@ pub async fn cleanup_old_configurations(
                     });
                 }
 
-                if deployment_exists {
-                    let config_deployment_id = config_deployment_id.unwrap();
+                if deregister {
+                    let config_deployment_id = config_deployment_id
+                        .expect("deregister is only set when a deployment id is recorded");
 
                     debug!(
                         "Force-deleting Restate deployment {config_deployment_id} as its associated with old Configuration {config_name} in namespace {namespace}"
@@ -996,40 +1137,16 @@ pub async fn cleanup_old_configurations(
 
                 debug!("Deleting old Configuration {config_name} in namespace {namespace}");
                 delete_configuration(ctx, namespace, &config_name).await?;
-
-                continue;
-            }
-            (Some(remove_at), false, true) => {
-                // endpoint exists and remove at time is in the future, ensure we keep track of the soonest such time
-                next_removal = match next_removal {
-                    None => Some(remove_at),
-                    Some(next_removal) if next_removal > remove_at => Some(remove_at),
-                    els => els,
-                };
-
-                continue;
-            }
-            (None, _, true) => {
-                // endpoint exists and there's no valid remove_version_at annotation, create one
-                let config_api: Api<Configuration> = Api::namespaced(ctx.client.clone(), namespace);
-                let remove_at = schedule_version_removal(
-                    &config_api,
-                    namespace,
-                    &config_name,
-                    rsd.spec.restate.drain_delay_seconds(),
-                )
-                .await?;
-
-                // ensure we keep track of the soonest remove_at
-                next_removal = match next_removal {
-                    None => Some(remove_at),
-                    Some(next_removal) if next_removal > remove_at => Some(remove_at),
-                    els => els,
-                };
-
-                continue;
             }
         }
+    }
+
+    if let Some((message, requeue_after)) = held_teardown {
+        return Err(Error::StaleDeploymentUsage {
+            message,
+            requeue_after,
+            identity_changed: false,
+        });
     }
 
     // If there are active old deployments still draining but no removal is yet scheduled,
@@ -1046,6 +1163,7 @@ pub async fn cleanup_old_configurations(
     Ok(CleanupOutcome {
         blocking,
         next_removal,
+        unlisted_recheck,
         abandoned,
     })
 }

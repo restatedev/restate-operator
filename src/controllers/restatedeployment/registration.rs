@@ -9,6 +9,7 @@
 //! and leave the newer version serving traffic.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
 
 use kube::runtime::reflector::Store;
 use kube::{Resource, ResourceExt};
@@ -197,6 +198,10 @@ pub(super) struct RegisteredDeployment {
     pub id: String,
     /// The services Restate discovered at this endpoint — what [`confirm_latest`] checks.
     pub services: Vec<String>,
+    /// Whether Restate returned HTTP 200 (deployment already existed / unchanged) rather than
+    /// 201 Created. On a non-overwriting registration, `true` proves Restate already held this
+    /// deployment before the request.
+    pub already_existed: bool,
 }
 
 #[derive(Deserialize)]
@@ -257,22 +262,22 @@ pub(super) async fn register_deployment(
         .send()
         .await
         .map_err(Error::AdminCallFailed)?;
-    let resp: RegisterDeploymentResponse = check_admin_response(resp)
-        .await?
-        .json()
-        .await
-        .map_err(Error::AdminCallFailed)?;
+    let resp = check_admin_response(resp).await?;
+    let already_existed = resp.status() == reqwest::StatusCode::OK;
+    let resp: RegisterDeploymentResponse = resp.json().await.map_err(Error::AdminCallFailed)?;
 
     tracing::info!(
         deployment_id = %resp.id,
         url = %service_endpoint,
         force = overwrite.force(),
+        already_existed,
         "Successfully registered Restate deployment"
     );
 
     Ok(RegisteredDeployment {
         id: resp.id,
         services: resp.services.into_iter().map(|svc| svc.name).collect(),
+        already_existed,
     })
 }
 
@@ -288,6 +293,8 @@ pub(super) async fn confirm_latest(
     ctx: &Context,
     endpoint: &RestateAdminEndpoint,
     registered: &RegisteredDeployment,
+    rsd_uid: &str,
+    identity_changed: bool,
 ) -> Result<()> {
     if registered.services.is_empty() {
         // Nothing discovered at the endpoint. Not something this function can adjudicate;
@@ -297,34 +304,75 @@ pub(super) async fn confirm_latest(
 
     let latest = latest_deployment_by_service(ctx, endpoint).await?;
 
-    let superseded: Vec<&str> = registered
+    // Contradictory routing evidence (a service explicitly pointing elsewhere) takes
+    // precedence over missing entries: report `NotLatest` immediately rather than masking a
+    // real routing conflict as staleness.
+    let routed_elsewhere: Vec<String> = registered
         .services
         .iter()
-        .filter(|service| latest.get(*service).map(String::as_str) != Some(registered.id.as_str()))
+        .filter_map(|service| {
+            latest
+                .get(service)
+                .filter(|other| other.as_str() != registered.id.as_str())
+                .map(|other| format!("{service} -> {other}"))
+        })
+        .collect();
+
+    if !routed_elsewhere.is_empty() {
+        return Err(Error::DeploymentNotLatest {
+            message: format!(
+                "Restate registered deployment {} but still routes new invocations elsewhere: {}",
+                registered.id,
+                routed_elsewhere.join(", "),
+            ),
+            reason: "NotLatest".into(),
+            requeue_after: None,
+        });
+    }
+
+    // No service points elsewhere, yet one or more services Restate just discovered on this
+    // deployment are missing from `GET /services`. Treat this as a stale schema read (e.g. a
+    // restarting node, restate#6063) for the initial prompt window; if it persists past
+    // `STALE_USAGE_BACKOFF_AFTER`, escalate to `NotLatest` so a genuinely dropped service
+    // never stays silently `Ready=True`.
+    let missing: Vec<&str> = registered
+        .services
+        .iter()
+        .filter(|service| !latest.contains_key(*service))
         .map(String::as_str)
         .collect();
 
-    if superseded.is_empty() {
-        return Ok(());
+    if !missing.is_empty() {
+        let (requeue_after, persisted) = ctx
+            .absence_tracker
+            .stale_requeue_after(rsd_uid, Instant::now());
+        if !persisted {
+            return Err(Error::StaleDeploymentUsage {
+                message: format!(
+                    "Restate registered deployment {} with service(s) [{}], but GET /services does not list them yet; retrying after schema catches up",
+                    registered.id,
+                    missing.join(", "),
+                ),
+                requeue_after,
+                identity_changed,
+            });
+        }
+        let detail = missing
+            .iter()
+            .map(|service| format!("{service} -> (unregistered)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::DeploymentNotLatest {
+            message: format!(
+                "Restate registered deployment {} but GET /services still omits its service(s): {detail}",
+                registered.id,
+            ),
+            reason: "NotLatest".into(),
+            requeue_after: None,
+        });
     }
 
-    let detail = superseded
-        .iter()
-        .map(|service| match latest.get(*service) {
-            Some(other) => format!("{service} -> {other}"),
-            None => format!("{service} -> (unregistered)"),
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    Err(Error::DeploymentNotLatest {
-        message: format!(
-            "Restate registered deployment {} but still routes new invocations elsewhere: {detail}",
-            registered.id
-        ),
-        reason: "NotLatest".into(),
-        requeue_after: None,
-    })
+    Ok(())
 }
 
 async fn latest_deployment_by_service(

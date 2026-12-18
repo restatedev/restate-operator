@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::StreamExt;
@@ -48,10 +48,11 @@ use crate::{Error, Result};
 
 // Import our reconcilers
 use crate::controllers::restatedeployment::cleanup::{
-    BlockingVersion, CleanupMode, CleanupOutcome, DeploymentUsage, DeploymentUsageMap,
-    DeploymentUsageRows, RESTATE_REMOVE_VERSION_AT_ANNOTATION, blocked_deletion_requeue,
-    deployment_usage_query, describe_abandoned_versions, describe_blocking_versions,
-    drain_deadline, unschedule_version_removal,
+    AbsenceTracker, BlockingVersion, CleanupMode, CleanupOutcome, DeploymentUsage,
+    DeploymentUsageRows, DeploymentUsageSnapshot, RESTATE_REMOVE_VERSION_AT_ANNOTATION,
+    answer_was_stale, blocked_deletion_requeue, deployment_usage_query,
+    describe_abandoned_versions, describe_blocking_versions, drain_deadline,
+    unschedule_version_removal,
 };
 use crate::controllers::restatedeployment::reconcilers;
 use crate::controllers::restatedeployment::registration::{self, RegistrationAction};
@@ -105,6 +106,8 @@ pub(super) struct Context {
     pub metrics: Metrics,
     /// HTTP client
     pub http_client: reqwest::Client,
+    /// Per-RestateDeployment absence-confirmation and stale-backoff tracker.
+    pub absence_tracker: AbsenceTracker,
 }
 
 /// The client for the Restate admin API.
@@ -147,6 +150,7 @@ impl Context {
             metrics,
             diagnostics: state.diagnostics.clone(),
             http_client: admin_http_client(),
+            absence_tracker: AbsenceTracker::default(),
         })
     }
 
@@ -228,7 +232,8 @@ async fn reconcile(rs: Arc<RestateDeployment>, ctx: Arc<Context>) -> Result<Acti
         Err(err) => {
             warn!("reconcile failed: {:?}", err);
 
-            ctx.recorder
+            if let Err(pub_err) = ctx
+                .recorder
                 .publish(
                     &Event {
                         type_: EventType::Warning,
@@ -239,7 +244,13 @@ async fn reconcile(rs: Arc<RestateDeployment>, ctx: Arc<Context>) -> Result<Acti
                     },
                     &rs.object_ref(&()),
                 )
-                .await?;
+                .await
+            {
+                warn!(
+                    "Failed to publish FailedReconcile event for RestateDeployment '{}' in namespace {namespace}: {pub_err}",
+                    rs.name_any(),
+                );
+            }
 
             let err = Error::FinalizerError(Box::new(err));
             // Label the failure with the variant the reconciler actually raised. The
@@ -288,6 +299,7 @@ fn retry_after_error(rsd: &RestateDeployment, err: &Error) -> Duration {
             requeue_after: Some(requeue_after),
             ..
         } => *requeue_after,
+        Error::StaleDeploymentUsage { requeue_after, .. } => *requeue_after,
         // Cleanup never rewrites `Ready`, so while deleting, the calls have been failing
         // for at most as long as the deletion has run.
         Error::AdminCallFailed(_) | Error::AdminCallRejected { .. }
@@ -557,15 +569,21 @@ impl RestateDeployment {
             let latest_ids =
                 registration::latest_deployment_ids(&ctx, &self.spec.restate.register).await?;
             if latest_ids.contains(recorded_id) {
+                ctx.absence_tracker.clear_all(&my_uid);
                 return Ok((replicaset, None));
             }
         }
 
         let mut deployments = self.list_deployments(&ctx, CleanupMode::Rollout).await?;
+        // Clear missing-deployment observations for every id present in this snapshot right
+        // away so passes that exit before cleanup (Conflict, NotLatest, ClusterNotReady,
+        // failed POST) still invalidate earlier stale observations.
+        ctx.absence_tracker
+            .clear_present_in(&my_uid, &deployments.map);
 
         let action = registration::plan_registration(
             existing_deployment_id.as_deref(),
-            &deployments,
+            &deployments.map,
             || registration::owned_deployment_ids(&ctx.replicasets_store, namespace, &my_uid),
         );
 
@@ -587,6 +605,7 @@ impl RestateDeployment {
             });
         }
 
+        let mut identity_changed = false;
         if !matches!(action, RegistrationAction::AlreadyLatest { .. }) {
             let valid = async {
                 if let Some(cluster_name) = &self.spec.restate.register.cluster {
@@ -605,7 +624,13 @@ impl RestateDeployment {
                 Ok(()) => {}
                 // there is a chicken and egg situation if the cluster is out of capacity; the new version can't become ready until
                 // old versions are removed. so we remove them aggressively here
-                Err(ready_err @ Error::DeploymentNotReady { .. }) => {
+                Err(Error::DeploymentNotReady {
+                    message,
+                    reason,
+                    mut requeue_after,
+                    replica_set_status,
+                }) => {
+                    let default_requeue = requeue_after.unwrap_or(Duration::from_secs(60));
                     match reconcilers::replicaset::cleanup_old_replicasets(
                         namespace,
                         &ctx,
@@ -618,12 +643,66 @@ impl RestateDeployment {
                     )
                     .await
                     {
-                        Ok(_) => return Err(ready_err),
+                        Ok(outcome) => {
+                            // Only clamp to an unlisted-version re-check, never the 10s
+                            // active-blocking poll — otherwise every stuck rollout would
+                            // scan `/query` every 10s instead of 60s.
+                            if let Some(due) = outcome.unlisted_recheck {
+                                let until_due = (due - chrono::Utc::now())
+                                    .to_std()
+                                    .unwrap_or(Duration::from_secs(1))
+                                    .max(Duration::from_secs(1));
+                                requeue_after = Some(default_requeue.min(until_due));
+                            }
+                            return Err(Error::DeploymentNotReady {
+                                message,
+                                reason,
+                                requeue_after,
+                                replica_set_status,
+                            });
+                        }
+                        Err(Error::StaleDeploymentUsage {
+                            message: stale_msg,
+                            requeue_after: stale_requeue,
+                            ..
+                        }) => {
+                            warn!(
+                                name = %self.name_any(),
+                                namespace = %namespace,
+                                requeue_after_secs = %stale_requeue.as_secs(),
+                                "{stale_msg}"
+                            );
+                            let _ = ctx
+                                .recorder
+                                .publish(
+                                    &Event {
+                                        type_: EventType::Warning,
+                                        reason: "StaleDeploymentUsage".into(),
+                                        note: Some(stale_msg),
+                                        action: "Reconcile".into(),
+                                        secondary: None,
+                                    },
+                                    &self.object_ref(&()),
+                                )
+                                .await;
+                            requeue_after = Some(default_requeue.min(stale_requeue));
+                            return Err(Error::DeploymentNotReady {
+                                message,
+                                reason,
+                                requeue_after,
+                                replica_set_status,
+                            });
+                        }
                         Err(cleanup_err) => {
                             error!(
                                 "Failed to clean up old replicasets while waiting for current replicaset to become ready: {cleanup_err}"
                             );
-                            return Err(ready_err);
+                            return Err(Error::DeploymentNotReady {
+                                message,
+                                reason,
+                                requeue_after,
+                                replica_set_status,
+                            });
                         }
                     }
                 }
@@ -682,11 +761,52 @@ impl RestateDeployment {
                     .await?;
             }
 
+            identity_changed = self
+                .status
+                .as_ref()
+                .and_then(|s| s.deployment_id.as_deref())
+                != Some(registered.id.as_str());
+
+            // Registration goes through Restate's metadata store: returning the id we
+            // already recorded, or HTTP 200 (`Unchanged`) on a non-overwriting call, while
+            // `/query` omitted that id proves the `/query` answer was stale (e.g. a node
+            // that has not loaded its schema yet, restate#6063). Invalidate any prior missing
+            // observations for this RestateDeployment, and bail out before `confirm_latest`
+            // and cleanup so missing old versions are not treated as gone.
+            if answer_was_stale(
+                existing_deployment_id.as_deref(),
+                &registered.id,
+                registered.already_existed,
+                action.overwrite(),
+                &deployments.map,
+            ) {
+                ctx.absence_tracker.clear_missing(&my_uid);
+                let (requeue_after, _) = ctx
+                    .absence_tracker
+                    .stale_requeue_after(&my_uid, Instant::now());
+                return Err(Error::StaleDeploymentUsage {
+                    message: format!(
+                        "Restate's deployment usage answer omits deployment {}, which re-registering returned again; holding cleanup of old versions of {} in namespace {namespace}",
+                        registered.id,
+                        self.name_any(),
+                    ),
+                    requeue_after,
+                    identity_changed,
+                });
+            }
+
             // Registration's own response cannot distinguish "promoted" from "already
             // existed, nothing changed" — both are a 200 carrying this deployment id. Ask
             // Restate what it actually routes before treating this as done, or `Ready=True`
             // would go on meaning "the pods are up" rather than "new work lands here".
-            registration::confirm_latest(&ctx, &self.spec.restate.register, &registered).await?;
+            registration::confirm_latest(
+                &ctx,
+                &self.spec.restate.register,
+                &registered,
+                &my_uid,
+                identity_changed,
+            )
+            .await?;
 
             if let RegistrationAction::Promote { superseded_by } = &action {
                 ctx.recorder
@@ -719,7 +839,7 @@ impl RestateDeployment {
             // *every* service it serves — it may still be the endpoint for one this version
             // never discovered — so clearing the flag here could drain a version still taking
             // traffic. One extra pass is the cheaper mistake.
-            deployments.insert(
+            deployments.map.insert(
                 registered.id.clone(),
                 DeploymentUsage {
                     latest_for_service: true,
@@ -730,7 +850,7 @@ impl RestateDeployment {
 
         // Clean up old ReplicaSets that are no longer needed
 
-        let outcome = reconcilers::replicaset::cleanup_old_replicasets(
+        let outcome = match reconcilers::replicaset::cleanup_old_replicasets(
             namespace,
             &ctx,
             &rs_api,
@@ -740,8 +860,24 @@ impl RestateDeployment {
             &deployments,
             Some(&versioned_name),
         )
-        .await?;
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(Error::StaleDeploymentUsage {
+                message,
+                requeue_after,
+                identity_changed: cleanup_changed,
+            }) => {
+                return Err(Error::StaleDeploymentUsage {
+                    message,
+                    requeue_after,
+                    identity_changed: identity_changed || cleanup_changed,
+                });
+            }
+            Err(err) => return Err(err),
+        };
 
+        ctx.absence_tracker.clear_stale(&my_uid);
         Ok((replicaset, outcome.next_removal))
     }
 
@@ -963,6 +1099,43 @@ impl RestateDeployment {
                         "False".into(),
                     )
                 }
+                Err(Error::StaleDeploymentUsage {
+                    message,
+                    requeue_after,
+                    identity_changed,
+                }) => {
+                    warn!(
+                        name = %self.metadata.name.as_deref().unwrap_or("unknown"),
+                        namespace = %namespace,
+                        requeue_after_secs = %requeue_after.as_secs(),
+                        "{message}"
+                    );
+                    let _ = ctx
+                        .recorder
+                        .publish(
+                            &Event {
+                                type_: EventType::Warning,
+                                reason: "StaleDeploymentUsage".into(),
+                                note: Some(message.clone()),
+                                action: "Reconcile".into(),
+                                secondary: None,
+                            },
+                            &self.object_ref(&()),
+                        )
+                        .await;
+                    if !identity_changed
+                        && self.metadata.generation == rsd_status.observed_generation
+                        && existing_ready.is_some_and(|c| c.status == "True")
+                    {
+                        return Ok(Action::requeue(requeue_after));
+                    }
+                    (
+                        Ok(Action::requeue(requeue_after)),
+                        message,
+                        "StaleDeploymentUsage".into(),
+                        "Unknown".into(),
+                    )
+                }
                 Err(err) => {
                     let message = err.to_string();
                     (
@@ -1094,6 +1267,43 @@ impl RestateDeployment {
                         "False".into(),
                     )
                 }
+                Err(Error::StaleDeploymentUsage {
+                    message,
+                    requeue_after,
+                    identity_changed,
+                }) => {
+                    warn!(
+                        name = %self.metadata.name.as_deref().unwrap_or("unknown"),
+                        namespace = %namespace,
+                        requeue_after_secs = %requeue_after.as_secs(),
+                        "{message}"
+                    );
+                    let _ = ctx
+                        .recorder
+                        .publish(
+                            &Event {
+                                type_: EventType::Warning,
+                                reason: "StaleDeploymentUsage".into(),
+                                note: Some(message.clone()),
+                                action: "Reconcile".into(),
+                                secondary: None,
+                            },
+                            &self.object_ref(&()),
+                        )
+                        .await;
+                    if !identity_changed
+                        && self.metadata.generation == rsd_status.observed_generation
+                        && existing_ready.is_some_and(|c| c.status == "True")
+                    {
+                        return Ok(Action::requeue(requeue_after));
+                    }
+                    (
+                        Ok(Action::requeue(requeue_after)),
+                        message,
+                        "StaleDeploymentUsage".into(),
+                        "Unknown".into(),
+                    )
+                }
                 Err(err) => {
                     let message = err.to_string();
                     (
@@ -1184,7 +1394,7 @@ impl RestateDeployment {
         &self,
         ctx: &Context,
         mode: CleanupMode,
-    ) -> Result<DeploymentUsageMap> {
+    ) -> Result<DeploymentUsageSnapshot> {
         let sql_query = deployment_usage_query(mode);
 
         let resp = ctx
@@ -1202,7 +1412,7 @@ impl RestateDeployment {
             .await
             .map_err(Error::AdminCallFailed)?;
 
-        Ok(response.into_map())
+        Ok(DeploymentUsageSnapshot::from_map(response.into_map()))
     }
 
     /// How long ago deletion was requested, for pacing the retries of a blocked one.
@@ -1454,6 +1664,8 @@ impl RestateDeployment {
         let mode = CleanupMode::for_rsd(self);
 
         let my_uid = self.uid().expect("RestateDeployment to have a uid");
+        ctx.absence_tracker
+            .clear_present_in(&my_uid, &deployments.map);
 
         // Check if Knative mode
         let is_knative = matches!(
@@ -1476,11 +1688,7 @@ impl RestateDeployment {
             .await;
         }
 
-        let CleanupOutcome {
-            blocking,
-            next_removal,
-            abandoned,
-        } = if is_knative {
+        let cleanup_result = if is_knative {
             // Knative cleanup path
             reconcilers::knative::cleanup_old_configurations(
                 namespace,
@@ -1491,7 +1699,7 @@ impl RestateDeployment {
                 &deployments,
                 None,
             )
-            .await?
+            .await
         } else {
             // ReplicaSet cleanup path
             reconcilers::replicaset::cleanup_old_replicasets(
@@ -1504,7 +1712,50 @@ impl RestateDeployment {
                 &deployments,
                 None,
             )
-            .await?
+            .await
+        };
+
+        let CleanupOutcome {
+            blocking,
+            next_removal,
+            abandoned,
+            ..
+        } = match cleanup_result {
+            Ok(outcome) => outcome,
+            Err(Error::StaleDeploymentUsage {
+                message,
+                mut requeue_after,
+                identity_changed,
+            }) => {
+                self.report_deletion(
+                    &ctx,
+                    namespace,
+                    self.deletion_status(
+                        DeletionPhase::Draining,
+                        format!(
+                            "Holding deletion while confirming missing Restate deployment: {message}"
+                        ),
+                        &[],
+                    ),
+                )
+                .await;
+
+                if self.spec.restate.delete_policy()
+                    == crate::resources::restatedeployments::DeletePolicy::Drain
+                    && self.spec.restate.drain_on_timeout()
+                        == crate::resources::restatedeployments::OnTimeout::Force
+                    && let Some(until_deadline) = self.until_drain_deadline()
+                {
+                    requeue_after = requeue_after.min(until_deadline.max(Duration::from_secs(1)));
+                }
+
+                return Err(Error::StaleDeploymentUsage {
+                    message,
+                    requeue_after,
+                    identity_changed,
+                });
+            }
+            Err(err) => return Err(err),
         };
 
         if !abandoned.is_empty() {
@@ -1635,6 +1886,7 @@ impl RestateDeployment {
             });
         }
 
+        ctx.absence_tracker.clear_all(&my_uid);
         Ok(Action::await_change())
     }
 }
@@ -2023,6 +2275,23 @@ mod tests {
         assert_eq!(
             error_policy(Arc::new(make_rsd(None, "img")), &wrapped, ()),
             Action::requeue(Duration::from_secs(300))
+        );
+    }
+
+    #[test]
+    fn stale_deployment_usage_requeue_survives_the_finalizer_wrapper() {
+        let stale = Error::StaleDeploymentUsage {
+            message: "empty usage answer".into(),
+            requeue_after: Duration::from_secs(11),
+            identity_changed: false,
+        };
+        let wrapped = Error::FinalizerError(Box::new(
+            kube::runtime::finalizer::Error::CleanupFailed(stale),
+        ));
+
+        assert_eq!(
+            error_policy(Arc::new(make_rsd(None, "img")), &wrapped, ()),
+            Action::requeue(Duration::from_secs(11))
         );
     }
 

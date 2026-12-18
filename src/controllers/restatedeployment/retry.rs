@@ -84,7 +84,7 @@ pub(crate) fn healthy_requeue_after(
 /// Lengthen `interval` by a random 0–20%, so that resources whose timers started
 /// together, such as every deployment on a cluster that just went down, spread their
 /// admin calls out instead of arriving at the same instant.
-fn jitter(interval: Duration) -> Duration {
+pub(crate) fn jitter(interval: Duration) -> Duration {
     interval.mul_f64(1.0 + rand::random_range(0.0..0.2))
 }
 
