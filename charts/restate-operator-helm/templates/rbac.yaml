@@ -82,11 +82,13 @@ rules:
       - securitygrouppolicies
       - secretproviderclasses
       - replicasets
+      - poddisruptionbudgets
     verbs:
       - delete
     apiGroups:
       - batch
       - apps
+      - policy
       - networking.k8s.io
       - vpcresources.k8s.aws
       - secrets-store.csi.x-k8s.io

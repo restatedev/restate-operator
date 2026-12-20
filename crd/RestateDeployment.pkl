@@ -59,6 +59,24 @@ class Spec {
   /// mode.
   minReadySeconds: Int(isPositive)?
 
+  /// Optional PodDisruptionBudget for each version.
+  ///
+  /// When set, the operator creates one PodDisruptionBudget per version, selecting only that version's
+  /// pods (by pod-template-hash in ReplicaSet mode, by the Knative Configuration label in Knative mode),
+  /// so a voluntary disruption such as a node drain can't evict every pod of the version Restate is
+  /// calling. A single budget over the pod template's labels would count every version's pods, letting
+  /// healthy pods of other versions make room for evicting all of this one's.
+  ///
+  /// This is a pass-through PodDisruptionBudget `.spec`: provide `minAvailable` or `maxUnavailable`, and
+  /// optionally `unhealthyPodEvictionPolicy`. The operator injects `selector` per version, so it must be
+  /// omitted.
+  ///
+  /// The budget is applied to the latest version and owned by its ReplicaSet or Configuration, so a
+  /// superseded version keeps it while it drains and loses it when it is removed. Prefer
+  /// `maxUnavailable`: `minAvailable: 1` on a version scaled to one replica blocks every drain of that
+  /// pod's node.
+  podDisruptionBudget: Dynamic?
+
   /// Number of desired pods. Defaults to 1. Only used in ReplicaSet mode.
   ///
   /// Default if undefined: `1`

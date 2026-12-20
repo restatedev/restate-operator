@@ -533,6 +533,7 @@ For the full schema as a [Pkl](https://pkl-lang.org/) template see [`crd/Restate
 | `minReadySeconds` | `integer` | Minimum seconds a new pod should be ready before it's considered available. Defaults to 0. |
 | `revisionHistoryLimit`| `integer` | Number of old ReplicaSets to retain for rollbacks. Defaults to 10. |
 | `autoscaling` | `object` | Optional. Per-version `HorizontalPodAutoscaler` template for draining (non-latest) versions. ReplicaSet mode only. See details below. |
+| `podDisruptionBudget` | `object` | Optional. Per-version `PodDisruptionBudget` template. See details below. |
 
 ---
 
@@ -584,6 +585,25 @@ The `register` field must specify exactly one of `cluster`, `service`, or `url`.
 | `namespace` | `string` | **Required**. The namespace of the service. |
 | `path` | `string` | An optional URL path to be prepended to admin API paths. Should not end with a `/`. |
 | `port` | `integer` | The port on the service that hosts the admin API. Defaults to 9070. |
+
+---
+
+#### `spec.podDisruptionBudget`
+
+Optional. When set, the operator creates one `PodDisruptionBudget` per version, selecting only that version's pods (by `pod-template-hash` in ReplicaSet mode, by `serving.knative.dev/configuration` in Knative mode), so a voluntary disruption such as a node drain can't evict every pod of the version Restate is calling.
+
+A single budget over the pod template's labels does not give this guarantee: it counts the pods of every version, so while older versions drain, their healthy pods make room for evicting all of the latest version's pods at once.
+
+The field is a pass-through `PodDisruptionBudget` `.spec`: provide `minAvailable` or `maxUnavailable`, and optionally `unhealthyPodEvictionPolicy`. The operator injects `selector` per version, so it must be omitted. The budget is applied to the latest version and owned by its `ReplicaSet` or Knative `Configuration`, so a superseded version keeps it while it drains and loses it when it is removed. Removing the field deletes the latest version's budget.
+
+Prefer `maxUnavailable`: `minAvailable: 1` on a version running a single replica blocks every drain of that pod's node.
+
+```yaml
+spec:
+  replicas: 2
+  podDisruptionBudget:
+    maxUnavailable: 1
+```
 
 ---
 
