@@ -51,6 +51,19 @@ spec:
                       When enabled, the operator will call the Restate gRPC ProvisionCluster API after pods are running.
                       Defaults to false for backwards compatibility.
                     type: boolean
+                  logReplication:
+                    description: |-
+                      logReplication is the number of nodes each log record is copied to. The operator raises a
+                      running cluster to it once at least 2 * logReplication - 1 log-servers are ready.
+                      It cannot be decreased. If unset, log replication is left alone.
+                    format: int32
+                    maximum: 255.0
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
+                    x-kubernetes-validations:
+                    - message: logReplication cannot be decreased
+                      rule: self >= oldSelf
                 type: object
               clusterName:
                 description: clusterName sets the RESTATE_CLUSTER_NAME environment variable. Defaults to the object name.
@@ -3870,6 +3883,9 @@ spec:
             - compute
             - storage
             type: object
+            x-kubernetes-validations:
+            - message: spec.compute.replicas must be at least 2 * spec.cluster.logReplication - 1
+              rule: '!has(self.cluster) || !has(self.cluster.logReplication) || 2 * self.cluster.logReplication - 1 <= (has(self.compute.replicas) ? self.compute.replicas : 1)'
           status:
             description: |-
               Status of the RestateCluster.
@@ -3906,6 +3922,16 @@ spec:
                   type: object
                 nullable: true
                 type: array
+              observed:
+                description: Cluster configuration the operator last read from the running cluster.
+                nullable: true
+                properties:
+                  logReplication:
+                    description: The cluster's log replication, as last read.
+                    format: int32
+                    nullable: true
+                    type: integer
+                type: object
               provisioned:
                 description: |-
                   Whether the cluster has been provisioned by the operator.

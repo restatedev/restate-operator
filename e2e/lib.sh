@@ -115,8 +115,10 @@ install_metrics_server() {
 
 install_crds() {
   step "Install CRDs"
+  # The operator stays NotReady until all three CRDs are served.
   kc apply --server-side -f "${REPO_ROOT}/crd/restateclusters.yaml"
   kc apply --server-side -f "${REPO_ROOT}/crd/restatedeployments.yaml"
+  kc apply --server-side -f "${REPO_ROOT}/crd/restatecloudenvironments.yaml"
 }
 
 build_and_load_images() {

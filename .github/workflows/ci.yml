@@ -117,3 +117,41 @@ jobs:
         env:
           SKIP_BUILD: "1"
         run: ./e2e/rollback.sh
+
+  e2e-log-replication:
+    name: E2E log replication
+    runs-on: ubuntu-latest
+    needs: build-image
+    # A run takes under 15 minutes; the margin lets a slow runner report failures.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5.1.0
+      - name: Install just
+        uses: extractions/setup-just@v4.0.0
+
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: operator-image
+          path: /tmp
+      - name: Load the operator image
+        run: docker load -i /tmp/operator-image.tar
+
+      - name: Build the greeter image
+        working-directory: examples/services/greeter
+        run: just docker
+
+      # Created here so both images load before the operator starts; the script reuses it.
+      - name: Create kind cluster
+        uses: helm/kind-action@v1.14.0
+        with:
+          cluster_name: restate-log-replication-e2e
+
+      - name: Load images into kind
+        run: |
+          kind load docker-image ghcr.io/restatedev/restate-operator:local --name restate-log-replication-e2e
+          kind load docker-image dev.local/restatedev/restate-operator/greeter:local --name restate-log-replication-e2e
+
+      - name: Run the log replication e2e
+        env:
+          SKIP_BUILD: "1"
+        run: ./e2e/log-replication.sh

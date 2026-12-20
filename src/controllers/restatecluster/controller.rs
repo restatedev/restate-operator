@@ -46,7 +46,8 @@ use crate::resources::azureidentities::{
 use crate::resources::iampolicymembers::IAMPolicyMember;
 use crate::resources::podidentityassociations::PodIdentityAssociation;
 use crate::resources::restateclusters::{
-    RESTATE_CLUSTER_FINALIZER, RestateCluster, RestateClusterCondition, RestateClusterStatus,
+    RESTATE_CLUSTER_FINALIZER, RestateCluster, RestateClusterCondition, RestateClusterObserved,
+    RestateClusterStatus,
 };
 use crate::resources::secretproviderclasses::SecretProviderClass;
 use crate::resources::securitygrouppolicies::SecurityGroupPolicy;
@@ -56,6 +57,7 @@ use super::reconcilers::azure::{
     AzureWorkloadIdentityConfig, CANARY_JOB_NAME as AZURE_CANARY_JOB_NAME,
 };
 use super::reconcilers::compute::reconcile_compute;
+use super::reconcilers::log_replication::reconcile_log_replication;
 use super::reconcilers::network_policies::reconcile_network_policies;
 use super::reconcilers::object_meta;
 use super::reconcilers::signing_key::reconcile_signing_key;
@@ -233,14 +235,7 @@ impl RestateCluster {
             .await?;
         }
 
-        reconcile_network_policies(
-            &ctx,
-            name,
-            &base_metadata,
-            self.spec.security.as_ref(),
-            self.spec.cluster.as_ref(),
-        )
-        .await?;
+        reconcile_network_policies(&ctx, name, &base_metadata, self.spec.security.as_ref()).await?;
 
         let signing_key = reconcile_signing_key(
             &ctx,
@@ -321,6 +316,7 @@ impl RestateCluster {
                 conditions: Some(conditions),
                 reconciliation: Some(ReconciliationState::Disabled),
                 provisioned: self.status.as_ref().and_then(|s| s.provisioned),
+                observed: self.status.as_ref().and_then(|s| s.observed.clone()),
             }
         }));
         let ps = PatchParams::apply("restate-operator").force();
@@ -336,9 +332,12 @@ impl RestateCluster {
 
         // Track whether we should set provisioned = true in status
         let mut set_provisioned = false;
+        // reconcile returns Ok only once every pod is ready
+        let mut all_ready = false;
 
-        let (result, message, reason, status) = match self.reconcile(ctx, &name).await {
+        let (result, message, reason, status) = match self.reconcile(ctx.clone(), &name).await {
             Ok(()) => {
+                all_ready = true;
                 // If no events were received, check back every 5 minutes
                 let action = Action::requeue(Duration::from_secs(5 * 60));
 
@@ -402,6 +401,28 @@ impl RestateCluster {
             }
         };
 
+        // Read on each reconcile; changed only when every pod is ready
+        let observed = match reconcile_log_replication(
+            &name,
+            &ctx.cluster_dns,
+            self.spec.compute.replicas.unwrap_or(1),
+            self.spec
+                .cluster
+                .as_ref()
+                .and_then(|c| c.log_replication)
+                .filter(|_| all_ready),
+        )
+        .await
+        {
+            Ok(log_replication) => log_replication.map(|n| RestateClusterObserved {
+                log_replication: Some(n),
+            }),
+            Err(e) => {
+                warn!(error = %e, "Could not read log replication");
+                self.status.as_ref().and_then(|s| s.observed.clone())
+            }
+        };
+
         let existing_ready = self
             .status
             .as_ref()
@@ -446,6 +467,7 @@ impl RestateCluster {
                     &ready_status,
                 )),
                 provisioned,
+                observed,
             }
         }));
         let ps = PatchParams::apply("restate-operator").force();
@@ -936,6 +958,7 @@ mod tests {
                 ..Default::default()
             }]),
             provisioned: Some(true),
+            observed: None,
             reconciliation: None,
         });
         assert_eq!(passed(vec![first, status_written]).await, vec!["1"]);
