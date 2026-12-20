@@ -20,9 +20,9 @@ use tokio::sync::RwLock;
 use tracing::*;
 
 use crate::controllers::{
-    CrdWait, Diagnostics, RECONCILING_CONDITION, ReadinessGate, State, log_suspended,
-    owned_annotations, reconciliation_suspended, state_after_reconcile, suspended_message,
-    wait_for_crd,
+    CrdWait, Diagnostics, RECONCILING_CONDITION, ReadinessGate, State, cluster_scoped_owners,
+    log_suspended, owned_annotations, reconciliation_suspended, state_after_reconcile,
+    suspended_message, wait_for_crd,
 };
 use crate::metrics::Metrics;
 use crate::resources::ReconciliationState;
@@ -330,7 +330,7 @@ pub async fn run(client: Client, metrics: Metrics, state: State) {
     // Create a controller for RestateCloudEnvironment
     controller::Controller::new(rce, not_created_cfg)
         .shutdown_on_signal()
-        .owns(deployments, cfg.clone())
+        .watches(deployments, cfg.clone(), cluster_scoped_owners)
         .run(
             reconcile,
             error_policy,
