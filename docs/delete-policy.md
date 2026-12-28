@@ -40,13 +40,20 @@ Per version, the operator asks Restate for two counts:
   invocations, whose execution time can be arbitrarily far out — a deletion held by one of
   these may never clear on its own.
 
+An invocation that isn't pinned yet but has a deployment affinity counts as **unpinned** for the
+deployment it has the affinity to, even when a newer version is the registered endpoint of its
+service. If the affinity is `PREFERRED`, Restate may still run it
+on the latest deployment, so it counts there as well: such an invocation can appear under two
+versions, and twice in the total. Rollouts count affinities too, so an old version is kept while
+invocations are waiting to start on it.
+
 Completed invocations don't count, even though Restate keeps them in
 `sys_invocation_status` for the retention window (24h by default).
 
 A `force` deletion blocks on nothing, so it doesn't run the query that attributes unpinned
-work; the counts it reports for what it walked over are labelled pinned-only for that
-reason. (An `onTimeout: force` drain whose deadline expires after the query has already
-run does have both counts, and reports both.)
+work without an affinity; when it finds no other unpinned work, the counts it reports for what
+it walked over are labelled pinned-only for that reason. (An `onTimeout: force` drain whose
+deadline expires after the query has already run does have both counts, and reports both.)
 
 ## Watching a deletion
 

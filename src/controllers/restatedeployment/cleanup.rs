@@ -82,7 +82,8 @@ pub(crate) struct DeploymentUsage {
     pub latest_for_service: bool,
     /// Unfinished invocations already bound to this deployment.
     pub pinned_invocations: u64,
-    /// Unfinished invocations not yet bound to any deployment
+    /// Unfinished invocations not yet bound to any deployment, but expected to run on this
+    /// one: through a deployment affinity, or because it serves their service.
     pub unpinned_invocations: u64,
 }
 
@@ -112,41 +113,91 @@ impl DeploymentUsage {
     }
 }
 
+/// Counts 1 if the Restate server records deployment affinities, 0 if it predates them. It
+/// only reads schema metadata, so it is cheap next to [`deployment_usage_query`].
+///
+/// This asks for the column rather than the server version because the same version is
+/// reported by servers with and without it.
+pub(crate) const AFFINITY_SUPPORT_QUERY: &str = "SELECT COUNT(*) AS n \
+     FROM information_schema.columns \
+     WHERE table_name = 'sys_invocation_status' AND column_name = 'affinity_deployment_id'";
+
+/// The one row of [`AFFINITY_SUPPORT_QUERY`].
+#[derive(Debug, Deserialize)]
+pub(crate) struct CountRow {
+    pub n: i64,
+}
+
+/// What Restate's `/query` endpoint returns.
+#[derive(Debug, Deserialize)]
+pub(crate) struct QueryRows<T> {
+    pub rows: Vec<T>,
+}
+
+/// Whether the answer to [`AFFINITY_SUPPORT_QUERY`] says affinities are recorded.
+pub(crate) fn supports_affinity(answer: &QueryRows<CountRow>) -> bool {
+    answer.rows.iter().any(|row| row.n > 0)
+}
+
 /// The Restate SQL behind [`DeploymentUsageMap`]: one row per registered deployment.
 ///
-/// The unpinned count is the expensive half. Attributing an invocation that carries no
-/// `pinned_deployment_id` needs `target_service_name`, which is nested inside the encoded
+/// An invocation needs the deployment it is pinned to or, until it is pinned, the one it has
+/// an affinity to. The affinity stays set after pinning, so the pinned deployment goes first
+/// and each invocation is counted once. Both come out of the same single scan of
+/// `sys_invocation_status`. `has_affinity` is false for servers without the affinity columns,
+/// where naming them would fail the query; see [`AFFINITY_SUPPORT_QUERY`].
+///
+/// Attributing the unpinned invocations without an affinity is the expensive half. It needs
+/// `target_service_name`, which is nested inside the encoded
 /// invocation target and so costs a decode per scanned row, plus a join against
 /// `sys_service` — on top of a second pass over `sys_invocation_status` across every
 /// partition. Only a drain needs the answer -- a force deletion blocks on nothing, and
-/// unpinned work is attributed through
+/// this work is attributed through
 /// `sys_service.deployment_id`, the same column that sets `latest_for_service`, so during a
 /// rollout a non-zero count could only ever name a deployment that flag is already holding.
-/// The rollout query therefore doesn't ask, and selects a constant so both modes return one
-/// row shape.
+/// The rollout query therefore doesn't ask.
+///
+/// A `preferred` affinity falls back to the service's latest deployment when the preferred
+/// one can't run the handler, which SQL can't tell. A drain therefore counts such an
+/// invocation for both deployments, so that neither is removed from under it. A `required`
+/// one never falls back.
 ///
 /// DataFusion does fold a shared query guarded by `WHERE 1 = 0` down to the same plan
 /// (checked with `EXPLAIN` against Restate 1.7.2 — the `unpinned` scan disappears
 /// entirely), but building the two strings here says what we mean rather than leaving the
 /// cost of the reconcile path resting on an optimiser pass across server versions we don't
 /// pin.
-pub(crate) fn deployment_usage_query(mode: CleanupMode) -> String {
+pub(crate) fn deployment_usage_query(mode: CleanupMode, has_affinity: bool) -> String {
+    let (needed_deployment, runs_on_latest) = if has_affinity {
+        (
+            "COALESCE(pinned_deployment_id, affinity_deployment_id)",
+            r#"
+                  AND (i.affinity_deployment_id IS NULL
+                       OR (i.affinity_policy = 'preferred'
+                           AND i.affinity_deployment_id != s.deployment_id))"#,
+        )
+    } else {
+        ("pinned_deployment_id", "")
+    };
+
     let (unpinned_cte, unpinned_count, unpinned_join) = if mode.needs_unpinned_count() {
         (
-            r#",
+            format!(
+                r#",
             unpinned AS (
                 SELECT s.deployment_id AS id, COUNT(*) AS n
                 FROM sys_invocation_status i
                 JOIN sys_service s ON s.name = i.target_service_name
                 WHERE i.pinned_deployment_id IS NULL
-                  AND i.status != 'completed'
+                  AND i.status != 'completed'{runs_on_latest}
                 GROUP BY s.deployment_id
-            )"#,
-            "COALESCE(u.n, 0)",
+            )"#
+            ),
+            " + COALESCE(u.n, 0)",
             "\n            LEFT JOIN unpinned u ON d.id = u.id",
         )
     } else {
-        ("", "0", "")
+        (String::new(), "", "")
     };
 
     // The counts are LEFT JOINed onto `sys_deployment` so that a deployment with no
@@ -159,19 +210,21 @@ pub(crate) fn deployment_usage_query(mode: CleanupMode) -> String {
                 FROM sys_service
                 WHERE deployment_id IS NOT NULL
             ),
-            pinned AS (
-                SELECT pinned_deployment_id AS id, COUNT(*) AS n
+            needed AS (
+                SELECT {needed_deployment} AS id,
+                       COUNT(pinned_deployment_id) AS pinned,
+                       COUNT(*) - COUNT(pinned_deployment_id) AS affine
                 FROM sys_invocation_status
-                WHERE pinned_deployment_id IS NOT NULL AND status != 'completed'
-                GROUP BY pinned_deployment_id
+                WHERE {needed_deployment} IS NOT NULL AND status != 'completed'
+                GROUP BY {needed_deployment}
             ){unpinned_cte}
             SELECT d.id AS deployment_id,
                    l.id IS NOT NULL AS latest_for_service,
-                   COALESCE(p.n, 0) AS pinned_invocations,
-                   {unpinned_count} AS unpinned_invocations
+                   COALESCE(n.pinned, 0) AS pinned_invocations,
+                   COALESCE(n.affine, 0){unpinned_count} AS unpinned_invocations
             FROM sys_deployment d
             LEFT JOIN latest l ON d.id = l.id
-            LEFT JOIN pinned p ON d.id = p.id{unpinned_join}
+            LEFT JOIN needed n ON d.id = n.id{unpinned_join}
         "#
     )
 }
@@ -186,10 +239,7 @@ pub(crate) struct DeploymentUsageRow {
     pub unpinned_invocations: i64,
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct DeploymentUsageRows {
-    pub rows: Vec<DeploymentUsageRow>,
-}
+pub(crate) type DeploymentUsageRows = QueryRows<DeploymentUsageRow>;
 
 impl DeploymentUsageRows {
     pub(crate) fn into_map(self) -> DeploymentUsageMap {
@@ -205,7 +255,7 @@ impl DeploymentUsageRows {
             usage_by_deployment
                 .entry(row.deployment_id)
                 // two rows for one deployment id shouldnt happen: `latest` is DISTINCT,
-                // `pinned`/`unpinned` are grouped, sys_deployment holds one row per id, and
+                // `needed`/`unpinned` are grouped, sys_deployment holds one row per id, and
                 // all three are LEFT JOINed. we take the most conservative view of each
                 // fact if a future query shape ever does produce duplicates.
                 .and_modify(|existing| existing.merge(usage))
@@ -299,10 +349,10 @@ pub(crate) fn describe_blocking_versions(blocking: &[BlockingVersion]) -> String
 
 /// Render the versions a force deletion tore down with work still in flight.
 ///
-/// Usually pinned-only, because the query a force deletion runs doesn't attribute unpinned
-/// work -- so the count is labelled "pinned" rather than "unfinished", which would read as
-/// a total it isn't. A pass whose `onTimeout: force` deadline expired after the query ran
-/// does have the unpinned count, and reports it.
+/// The query a force deletion runs only attributes unpinned work that has a deployment
+/// affinity -- so without any, the count is labelled "pinned" rather than "unfinished", which
+/// would read as a total it isn't. A pass whose `onTimeout: force` deadline expired after the
+/// query ran has the whole unpinned count, and reports it.
 pub(crate) fn describe_abandoned_versions(abandoned: &[BlockingVersion]) -> String {
     abandoned
         .iter()
@@ -1470,27 +1520,48 @@ mod tests {
     }
 
     #[test]
-    fn rollout_query_does_not_pay_for_the_unpinned_count() {
-        let query = deployment_usage_query(CleanupMode::Rollout);
+    fn only_a_drain_pays_for_a_second_scan() {
+        for has_affinity in [false, true] {
+            // nothing blocks a force deletion, so there is nothing to attribute there either
+            for mode in [CleanupMode::Rollout, CleanupMode::ForceDeleting] {
+                let query = deployment_usage_query(mode, has_affinity);
 
-        // no second scan of sys_invocation_status, and no decode of the nested
-        // target_service_name to join it against sys_service
-        assert_eq!(query.matches("sys_invocation_status").count(), 1);
-        assert!(!query.contains("target_service_name"));
-        assert!(!query.contains("unpinned AS"));
+                // no second scan of sys_invocation_status, and no decode of the nested
+                // target_service_name to join it against sys_service
+                assert_eq!(query.matches("sys_invocation_status").count(), 1);
+                assert!(!query.contains("target_service_name"));
+                assert!(!query.contains("unpinned AS"));
 
-        // ...but the column is still projected, so one row struct parses both modes
-        assert!(query.contains("AS unpinned_invocations"));
-        assert!(query.contains("AS pinned_invocations"));
-        assert!(query.contains("AS latest_for_service"));
+                // ...but the column is still projected, so one row struct parses all modes
+                assert!(query.contains("AS unpinned_invocations"));
+                assert!(query.contains("AS pinned_invocations"));
+                assert!(query.contains("AS latest_for_service"));
+            }
+
+            let query = deployment_usage_query(CleanupMode::Deleting, has_affinity);
+            assert_eq!(query.matches("sys_invocation_status").count(), 2);
+        }
     }
 
     #[test]
-    fn force_deletion_does_not_pay_for_the_unpinned_count_either() {
-        // nothing blocks a force deletion, so there is nothing to attribute
-        let query = deployment_usage_query(CleanupMode::ForceDeleting);
-        assert_eq!(query.matches("sys_invocation_status").count(), 1);
-        assert!(!query.contains("unpinned AS"));
+    fn affinity_columns_are_only_named_on_servers_that_have_them() {
+        for mode in [
+            CleanupMode::Rollout,
+            CleanupMode::Deleting,
+            CleanupMode::ForceDeleting,
+        ] {
+            assert!(!deployment_usage_query(mode, false).contains("affinity"));
+            assert!(
+                deployment_usage_query(mode, true)
+                    .contains("COALESCE(pinned_deployment_id, affinity_deployment_id)")
+            );
+        }
+
+        let answer = |n| QueryRows {
+            rows: vec![CountRow { n }],
+        };
+        assert!(supports_affinity(&answer(1)));
+        assert!(!supports_affinity(&answer(0)));
     }
 
     #[test]
@@ -1505,7 +1576,7 @@ mod tests {
 
     #[test]
     fn abandoned_versions_report_what_was_walked_over() {
-        // the force query doesn't attribute unpinned work, so the count says "pinned"
+        // the force query only attributes unpinned work with an affinity, so the count says "pinned"
         // rather than claiming to be every unfinished invocation
         assert_eq!(
             describe_abandoned_versions(&[blocking("greeter-abc123", usage(false, 4, 0))]),
@@ -1537,11 +1608,10 @@ mod tests {
 
     #[test]
     fn deleting_query_counts_unpinned_work_through_the_service() {
-        let query = deployment_usage_query(CleanupMode::Deleting);
+        let query = deployment_usage_query(CleanupMode::Deleting, false);
 
-        assert_eq!(query.matches("sys_invocation_status").count(), 2);
         assert!(query.contains("JOIN sys_service s ON s.name = i.target_service_name"));
-        assert!(query.contains("COALESCE(u.n, 0) AS unpinned_invocations"));
+        assert!(query.contains(" + COALESCE(u.n, 0) AS unpinned_invocations"));
         assert!(query.contains("LEFT JOIN unpinned u ON d.id = u.id"));
     }
 
@@ -1550,7 +1620,7 @@ mod tests {
         // completed invocations linger in sys_invocation_status for the retention window;
         // counting them would hold a deletion open for a full day of drained history
         for mode in [CleanupMode::Rollout, CleanupMode::Deleting] {
-            let query = deployment_usage_query(mode);
+            let query = deployment_usage_query(mode, true);
             assert_eq!(
                 query.matches("status != 'completed'").count(),
                 query.matches("sys_invocation_status").count(),

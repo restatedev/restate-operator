@@ -48,11 +48,11 @@ use crate::{Error, Result};
 
 // Import our reconcilers
 use crate::controllers::restatedeployment::cleanup::{
-    AbsenceTracker, BlockingVersion, CleanupMode, CleanupOutcome, DeploymentUsage,
-    DeploymentUsageRows, DeploymentUsageSnapshot, RESTATE_REMOVE_VERSION_AT_ANNOTATION,
-    answer_was_stale, blocked_deletion_requeue, deployment_usage_query,
-    describe_abandoned_versions, describe_blocking_versions, drain_deadline,
-    unschedule_version_removal,
+    AFFINITY_SUPPORT_QUERY, AbsenceTracker, BlockingVersion, CleanupMode, CleanupOutcome,
+    DeploymentUsage, DeploymentUsageRows, DeploymentUsageSnapshot, QueryRows,
+    RESTATE_REMOVE_VERSION_AT_ANNOTATION, answer_was_stale, blocked_deletion_requeue,
+    deployment_usage_query, describe_abandoned_versions, describe_blocking_versions,
+    drain_deadline, supports_affinity, unschedule_version_removal,
 };
 use crate::controllers::restatedeployment::reconcilers;
 use crate::controllers::restatedeployment::registration::{self, RegistrationAction};
@@ -1397,24 +1397,33 @@ impl RestateDeployment {
         ctx: &Context,
         mode: CleanupMode,
     ) -> Result<DeploymentUsageSnapshot> {
-        let sql_query = deployment_usage_query(mode);
+        // Asked every time, because the server can be upgraded or rolled back in between.
+        let has_affinity = supports_affinity(&self.query(ctx, AFFINITY_SUPPORT_QUERY).await?);
+        let usage: DeploymentUsageRows = self
+            .query(ctx, &deployment_usage_query(mode, has_affinity))
+            .await?;
 
+        Ok(DeploymentUsageSnapshot::from_map(usage.into_map()))
+    }
+
+    /// Run a SQL query against the Restate admin API.
+    async fn query<T: serde::de::DeserializeOwned>(
+        &self,
+        ctx: &Context,
+        sql: &str,
+    ) -> Result<QueryRows<T>> {
         let resp = ctx
             .request(Method::POST, &self.spec.restate.register, "/query")?
             .header(reqwest::header::ACCEPT, "application/json")
-            .json(&serde_json::json!({
-                "query": sql_query
-            }))
+            .json(&serde_json::json!({ "query": sql }))
             .send()
             .await
             .map_err(Error::AdminCallFailed)?;
-        let response: DeploymentUsageRows = check_admin_response(resp)
+        check_admin_response(resp)
             .await?
             .json()
             .await
-            .map_err(Error::AdminCallFailed)?;
-
-        Ok(DeploymentUsageSnapshot::from_map(response.into_map()))
+            .map_err(Error::AdminCallFailed)
     }
 
     /// How long ago deletion was requested, for pacing the retries of a blocked one.
