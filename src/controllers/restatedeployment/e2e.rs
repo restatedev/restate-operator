@@ -12,7 +12,10 @@ use restate_sdk::prelude::*;
 use serde_json::json;
 use tokio::net::TcpListener;
 
-use super::cleanup::{CleanupMode, DeploymentUsageRows, deployment_usage_query};
+use super::cleanup::{
+    AFFINITY_SUPPORT_QUERY, CleanupMode, DeploymentUsageRows, deployment_usage_query,
+    supports_affinity,
+};
 
 // Restate 1.6.2. Digest-pinning keeps a registry tag rewrite from silently changing the
 // compatibility contract of this test.
@@ -136,7 +139,8 @@ impl Admin {
     }
 
     async fn usage(&self, mode: CleanupMode) -> super::cleanup::DeploymentUsageMap {
-        self.query::<DeploymentUsageRows>(&deployment_usage_query(mode))
+        let has_affinity = supports_affinity(&self.query(AFFINITY_SUPPORT_QUERY).await);
+        self.query::<DeploymentUsageRows>(&deployment_usage_query(mode, has_affinity))
             .await
             .into_map()
     }
@@ -209,9 +213,7 @@ async fn legacy_query_tracks_safe_rollout_decisions() {
 
     // The query engine is the readiness condition this test needs. It may serve the Admin port
     // before its partition is placed, so wait through only that documented transient here.
-    let _: DeploymentUsageRows = admin
-        .query(&deployment_usage_query(CleanupMode::Rollout))
-        .await;
+    admin.usage(CleanupMode::Rollout).await;
 
     let v1 = admin.register(&serve_greeter().await).await;
     let v2 = admin.register(&serve_greeter().await).await;
@@ -279,9 +281,7 @@ async fn legacy_query_attributes_unpinned_work_when_deleting() {
     };
 
     // As above: wait out the partition-placement transient before trusting a result.
-    let _: DeploymentUsageRows = admin
-        .query(&deployment_usage_query(CleanupMode::Deleting))
-        .await;
+    admin.usage(CleanupMode::Deleting).await;
 
     let v1 = admin.register(&serve_greeter().await).await;
 
